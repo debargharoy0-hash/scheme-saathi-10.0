@@ -7,6 +7,7 @@ interface GlobalFooterProps {
   lang: Lang;
   onNavigate: (view: ViewId, scrollToId?: string) => void;
   footerNote?: string;
+  onOpenAdminLogin?: () => void;
 }
 
 interface PortalLink {
@@ -161,7 +162,7 @@ const OFFICIAL_PORTALS: PortalLink[] = [
 
 type PolicyModal = "privacy" | "terms" | "accessibility" | null;
 
-export function GlobalFooter({ lang, onNavigate, footerNote }: GlobalFooterProps) {
+export function GlobalFooter({ lang, onNavigate, footerNote, onOpenAdminLogin }: GlobalFooterProps) {
   const [policyModal, setPolicyModal] = useState<PolicyModal>(null);
 
   return (
@@ -289,7 +290,18 @@ export function GlobalFooter({ lang, onNavigate, footerNote }: GlobalFooterProps
 
         <div className="mt-10 flex flex-col gap-2 border-t border-hairline pt-6 text-xs text-ink-muted dark:border-white/10 dark:text-slate-400 sm:flex-row sm:items-center sm:justify-between">
           <p>{t(lang, "footer.copyright", { year: new Date().getFullYear() })}</p>
-          <p>{footerNote?.trim() || t(lang, "footer.disclaimer")}</p>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <p>{footerNote?.trim() || t(lang, "footer.disclaimer")}</p>
+            {onOpenAdminLogin && (
+              <button
+                type="button"
+                onClick={onOpenAdminLogin}
+                className="text-[11px] text-ink-muted/75 underline-offset-2 hover:text-ink hover:underline cursor-pointer"
+              >
+                {t(lang, "admin.title")}
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

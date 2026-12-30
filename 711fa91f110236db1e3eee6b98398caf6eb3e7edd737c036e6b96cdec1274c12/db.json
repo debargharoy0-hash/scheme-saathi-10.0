@@ -485,6 +485,22 @@
       ],
       "error_log": [
         {
+          "at": "2026-12-30T18:24:48.287Z",
+          "message": "Gemini request timed out after 12s [chat] on gemini-4-hydrogen."
+        },
+        {
+          "at": "2026-12-30T18:22:44.669Z",
+          "message": "Gemini request timed out after 12s [translate_card_batch] on gemini-4-hydrogen."
+        },
+        {
+          "at": "2026-12-30T18:22:22.476Z",
+          "message": "Gemini request timed out after 10s [diagnose_rejection] on gemini-4-hydrogen."
+        },
+        {
+          "at": "2026-12-30T18:21:49.345Z",
+          "message": "Gemini request timed out after 12s [chat] on gemini-4-hydrogen."
+        },
+        {
           "at": "2026-12-29T19:17:46.983Z",
           "message": "Gemini HTTP 400 (BadRequestError) on gemini-4-hydrogen [document_ocr]: Unable to process input: the file or media data is empty, corrupted, or malformed."
         },
@@ -541,9 +557,9 @@
           "message": "Gemini HTTP 403 (PermissionDeniedError) on gemini-4-hydrogen [chat]: The Gemini API free tier is not available for this project. To use the Gemini API, please set up billing to upgrade to the paid tier at https://aistudio.google.com/billing. For more information, see https://aistudio.google.com/docs/troubleshooting#project-unavailable."
         }
       ],
-      "last_tested_at": "2026-12-29T19:17:46.983Z",
+      "last_tested_at": "2026-12-30T18:24:48.287Z",
       "last_test_ok": false,
-      "last_test_message": "Gemini HTTP 400 (BadRequestError) on gemini-4-hydrogen [document_ocr]: Unable to process input: the file or media data is empty, corrupted, or malformed."
+      "last_test_message": "Gemini request timed out after 12s [chat] on gemini-4-hydrogen."
     },
     {
       "id": "gemini_tts",
@@ -662,29 +678,39 @@
     "updated_by": "system"
   },
   "analytics": {
-    "total_searches": 8,
+    "total_searches": 10,
     "total_eligibility_checks": 2,
-    "total_checklists": 1,
+    "total_checklists": 2,
     "total_comparisons": 3,
-    "total_ai_queries": 18,
-    "total_errors": 16,
+    "total_ai_queries": 28,
+    "total_errors": 21,
     "scheme_views": {
-      "pm-kisan": 4
+      "pm-kisan": 4,
+      "csss-cus": 2,
+      "pmay-u": 1,
+      "pdos": 1,
+      "pms": 1,
+      "assp": 1,
+      "msy": 1,
+      "svmcms": 1
     },
     "category_searches": {
-      "agriculture": 7
+      "agriculture": 7,
+      "education": 5,
+      "housing": 1,
+      "business": 2
     },
     "feature_usage": {
-      "ai_assistant": 18,
-      "explore": 8,
+      "ai_assistant": 28,
+      "explore": 10,
       "eligibility_checker": 2,
       "scheme_comparator": 3,
-      "smart_checklist": 1
+      "smart_checklist": 2
     },
     "language_prefs": {
-      "en": 34,
-      "hi": 1,
-      "bn": 1
+      "en": 50,
+      "hi": 4,
+      "bn": 3
     },
     "top_questions": [
       {
@@ -706,6 +732,21 @@
         "query": "Which documents do I need for it?",
         "count": 2,
         "last_at": "2026-12-29T20:22:31.878Z"
+      },
+      {
+        "query": "hello",
+        "count": 2,
+        "last_at": "2026-12-30T18:21:36.490Z"
+      },
+      {
+        "query": "What is the difference between central and state schemes?",
+        "count": 2,
+        "last_at": "2026-12-30T18:21:36.513Z"
+      },
+      {
+        "query": "पश्चिम बंगाल के 19 वर्षीय कॉलेज छात्र के लिए कौन सी छात्रवृत्ति उपयुक्त हो सकती है?",
+        "count": 2,
+        "last_at": "2026-12-30T18:24:36.264Z"
       },
       {
         "query": "where is the admin portal?",
@@ -756,9 +797,59 @@
         "query": "आय प्रमाणपत्र का उद्देश्य क्या है?",
         "count": 1,
         "last_at": "2026-12-29T20:17:38.845Z"
+      },
+      {
+        "query": "सब्सिडी और छात्रवृत्ति में क्या अंतर है?",
+        "count": 1,
+        "last_at": "2026-12-30T18:21:36.996Z"
+      },
+      {
+        "query": "কেন্দ্রীয় ও রাজ্য প্রকল্পের পার্থক্য কী?",
+        "count": 1,
+        "last_at": "2026-12-30T18:21:37.002Z"
+      },
+      {
+        "query": "I am a 19-year-old undergraduate student from West Bengal with family income 2 lakh. Which scholarships might fit me?",
+        "count": 1,
+        "last_at": "2026-12-30T18:21:37.325Z"
+      },
+      {
+        "query": "পশ্চিমবঙ্গের ১৯ বছরের কলেজ ছাত্রের জন্য কোন বৃত্তি পাওয়া যেতে পারে?",
+        "count": 1,
+        "last_at": "2026-12-30T18:22:02.327Z"
       }
     ],
     "recent_errors": [
+      {
+        "id": "err_fc9ddfc104ef2d5f",
+        "source": "chat",
+        "message": "Gemini request timed out after 12s [chat] on gemini-4-hydrogen.",
+        "at": "2026-12-30T18:24:48.286Z"
+      },
+      {
+        "id": "err_b5db596fc3f86c42",
+        "source": "translate_batch",
+        "message": "Gemini request timed out after 12s [translate_card_batch] on gemini-4-hydrogen.",
+        "at": "2026-12-30T18:22:44.669Z"
+      },
+      {
+        "id": "err_7fc783835fa6c17b",
+        "source": "rejection_diagnose",
+        "message": "Gemini request timed out after 10s [diagnose_rejection] on gemini-4-hydrogen.",
+        "at": "2026-12-30T18:22:22.476Z"
+      },
+      {
+        "id": "err_f34122b6a1b0921e",
+        "source": "chat",
+        "message": "Gemini request timed out after 12s [chat] on gemini-4-hydrogen.",
+        "at": "2026-12-30T18:22:01.862Z"
+      },
+      {
+        "id": "err_9a8ac3da9d7d1f08",
+        "source": "chat",
+        "message": "Gemini request timed out after 12s [chat] on gemini-4-hydrogen.",
+        "at": "2026-12-30T18:21:49.345Z"
+      },
       {
         "id": "err_39e93c9be6bc7691",
         "source": "document_ocr",
@@ -857,12 +948,21 @@
       }
     ],
     "missing_documents": {
-      "aadhaar": 1
+      "aadhaar": 2,
+      "bank_passbook": 1,
+      "income_cert": 1,
+      "email_contact": 1,
+      "caste_cert": 1,
+      "disability_cert": 1
     },
     "eligibility_friction": {},
     "application_difficulties": {},
     "regional_activity": {
-      "uttar_pradesh": 6
+      "uttar_pradesh": 6,
+      "west_bengal": 2,
+      "karnataka": 1,
+      "madhya_pradesh": 2,
+      "tripura": 1
     }
   },
   "backups": [],

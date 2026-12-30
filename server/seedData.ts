@@ -188,8 +188,8 @@ export const SEED_CATEGORIES: CategoryRecord[] = [
   },
   {
     id: "education",
-    name: { en: "Girl Child & Savings", hi: "बालिका शिक्षा व बचत", bn: "কন্যা সন্তান ও সঞ্চয়" },
-    description: "Long-term tax-free savings for higher education and future needs.",
+    name: { en: "Education & Scholarships", hi: "शिक्षा और छात्रवृत्तियाँ", bn: "শিক্ষা ও বৃত্তি" },
+    description: "Scholarships, fellowships, tuition support, and education savings schemes.",
   },
   {
     id: "energy",

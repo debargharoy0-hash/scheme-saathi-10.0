@@ -1,6 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Lang, LocalizedText, SchemeRecord } from "./types.ts";
+
+export const TRANSLATION_SCHEMA_VERSION = "v2";
 
 export interface StoredSchemeCardTranslation {
   title?: string;
@@ -10,6 +13,8 @@ export interface StoredSchemeCardTranslation {
   eligibility_summary?: string;
   state_or_ministry?: string;
   target_beneficiaries?: string;
+  source_hash?: string;
+  schema_version?: string;
   updated_at?: string;
 }
 
@@ -109,15 +114,102 @@ function scheduleSave() {
   }, 250);
 }
 
+export function computeSchemeSourceHash(scheme: Pick<SchemeRecord, "title" | "summary" | "benefit" | "benefit_amount" | "eligibility_summary" | "state_or_ministry" | "ministry">): string {
+  const payload = JSON.stringify({
+    t: scheme.title?.en || "",
+    s: scheme.summary?.en || "",
+    b: scheme.benefit?.en || "",
+    ba: scheme.benefit_amount || "",
+    e: scheme.eligibility_summary || "",
+    m: scheme.state_or_ministry || scheme.ministry || "",
+  });
+  return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 12);
+}
+
+export function normalizeIndicDigits(input: string): string {
+  return String(input || "")
+    .replace(/[\u0966-\u096F]/g, (ch) => String(ch.charCodeAt(0) - 0x0966))
+    .replace(/[\u09E6-\u09EF]/g, (ch) => String(ch.charCodeAt(0) - 0x09E6));
+}
+
+/**
+ * Verifies that critical factual tokens (URLs, key numeric amounts/percentages,
+ * and strong negation/exclusion clauses) survive translation without silent loss.
+ */
+export function preservesCriticalFacts(
+  enSource: string,
+  translated: string,
+  lang: "hi" | "bn"
+): { ok: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  const src = String(enSource || "");
+  const out = String(translated || "");
+  if (!out.trim()) {
+    return { ok: false, reasons: ["empty_translation"] };
+  }
+
+  // 1. Preserve URLs verbatim
+  const urlMatches = src.match(/https?:\/\/[^\s),;]+/gi) || [];
+  for (const url of urlMatches.slice(0, 5)) {
+    const clean = url.replace(/[.]$/, "");
+    if (!out.includes(clean)) {
+      reasons.push(`missing_url:${clean}`);
+    }
+  }
+
+  // 2. Preserve significant numbers (>= 100 or percentages or rupee amounts)
+  const normOut = normalizeIndicDigits(out).replace(/,/g, "");
+  const numTokens = new Set<string>();
+  const rupeeRe = /(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rupeeRe.exec(src)) !== null) {
+    const n = m[1].replace(/,/g, "").replace(/\.0+$/, "");
+    if (n && n !== "0") numTokens.add(n);
+  }
+  const pctRe = /(\d+(?:\.\d+)?)\s*%/g;
+  while ((m = pctRe.exec(src)) !== null) {
+    numTokens.add(m[1]);
+  }
+  for (const token of numTokens) {
+    if (!normOut.includes(token)) {
+      reasons.push(`missing_number:${token}`);
+    }
+  }
+
+  // 3. Preserve strong negation/exclusion cues
+  const hasStrongNegation = /\b(not eligible|ineligible|cannot avail|shall not|not permitted|barred from|no other scholarship|excluded)\b/i.test(src);
+  if (hasStrongNegation) {
+    const hiNeg = /नहीं|अपात्र|वर्जित|प्रतिबंधित|मना|अयोग्य|अपवर्जित|निषिद्ध|बाहर|अन्य कोई नहीं/;
+    const bnNeg = /নয়|নেই|না|অযোগ্য|নিষিদ্ধ|বারণ|বঞ্চিত|বাদ|ব্যতীত/;
+    const enNeg = /\b(not|no|cannot|barred|ineligible|excluded)\b/i;
+    const okNeg =
+      lang === "hi"
+        ? hiNeg.test(out) || enNeg.test(out)
+        : bnNeg.test(out) || enNeg.test(out);
+    if (!okNeg) {
+      reasons.push("missing_negation");
+    }
+  }
+
+  return { ok: reasons.length === 0, reasons };
+}
+
 export function getSchemeTranslation(
   slug: string,
-  lang: Lang
+  lang: Lang,
+  opts?: { expectedSourceHash?: string }
 ): StoredSchemeFullTranslation | null {
   if (lang === "en") return null;
   const store = loadSchemeTranslations();
   const entry = store[slug];
   if (!entry) return null;
-  return entry[lang] || null;
+  const item = entry[lang];
+  if (!item) return null;
+  // Invalidate cache entry if caller requests source-hash verification and entry lacks or mismatches the hash
+  if (opts?.expectedSourceHash && item.source_hash !== opts.expectedSourceHash) {
+    return null;
+  }
+  return item;
 }
 
 export function saveCardTranslation(
@@ -131,6 +223,7 @@ export function saveCardTranslation(
   store[slug][lang] = {
     ...existing,
     ...data,
+    schema_version: TRANSLATION_SCHEMA_VERSION,
     updated_at: new Date().toISOString(),
   };
   scheduleSave();
@@ -147,6 +240,7 @@ export function saveFullTranslation(
   store[slug][lang] = {
     ...existing,
     ...data,
+    schema_version: TRANSLATION_SCHEMA_VERSION,
     full_translated: true,
     updated_at: new Date().toISOString(),
   };
@@ -306,8 +400,12 @@ export function applyLocalizedOverlay(scheme: SchemeRecord, lang: Lang): SchemeR
   const displayTitle = pickScriptField(tr?.title, scheme.title[lang], scheme.title.en, lang);
   const displaySummary = pickScriptField(tr?.summary, scheme.summary[lang], scheme.summary.en, lang);
   const displayBenefit = pickScriptField(tr?.benefit, scheme.benefit[lang], scheme.benefit.en, lang);
+  const currentHash = computeSchemeSourceHash(scheme);
+  const hashMatches = !tr?.source_hash || tr.source_hash === currentHash;
   const displayBenefitAmount =
-    tr?.benefit_amount && (hasDominantScript(tr.benefit_amount, lang) || /^[\d₹Rs.,\s\-+/%]+$/i.test(tr.benefit_amount))
+    hashMatches &&
+    tr?.benefit_amount &&
+    (hasDominantScript(tr.benefit_amount, lang) || /^[\d₹Rs.,\s\-+/%]+$/i.test(tr.benefit_amount))
       ? tr.benefit_amount
       : scheme.benefit_amount;
   const displayEligibilitySummary =

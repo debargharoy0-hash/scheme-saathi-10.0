@@ -94,17 +94,19 @@ export function TopBar({
               </button>
             );
           })}
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen(false);
-              onOpenAdminLogin();
-            }}
-            className="inline-flex items-center gap-1 rounded-md border border-[#102A43]/20 bg-[#102A43]/5 px-2.5 py-1 text-xs font-semibold text-[#102A43] transition-colors hover:border-[#2563EB] hover:bg-[#2563EB] hover:text-white dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300 dark:hover:bg-amber-400 dark:hover:text-[#102A43] whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            {t(lang, "admin.title")}
-          </button>
+          {user?.role === "admin" && (
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenAdminLogin();
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-[#102A43]/20 bg-[#102A43]/5 px-2.5 py-1 text-xs font-semibold text-[#102A43] transition-colors hover:border-[#2563EB] hover:bg-[#2563EB] hover:text-white dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300 dark:hover:bg-amber-400 dark:hover:text-[#102A43] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {t(lang, "admin.title")}
+            </button>
+          )}
         </nav>
 
         {/* Zone 3: Global Language Switcher + Theme toggle + primary action */}
@@ -186,17 +188,19 @@ export function TopBar({
                 {item.label}
               </button>
             ))}
-            <button
-              type="button"
-              onClick={() => {
-                setMenuOpen(false);
-                onOpenAdminLogin();
-              }}
-              className="mt-1 inline-flex items-center gap-2 rounded-lg border border-[#102A43]/20 bg-[#102A43]/5 px-3 py-2.5 text-left text-sm font-semibold text-[#102A43] dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300"
-            >
-              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-              {t(lang, "admin.title")}
-            </button>
+            {user?.role === "admin" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenAdminLogin();
+                }}
+                className="mt-1 inline-flex items-center gap-2 rounded-lg border border-[#102A43]/20 bg-[#102A43]/5 px-3 py-2.5 text-left text-sm font-semibold text-[#102A43] dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300"
+              >
+                <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                {t(lang, "admin.title")}
+              </button>
+            )}
           </div>
           <div className="mt-3 flex items-center gap-1.5 border-t border-hairline pt-3">
             {LANG_OPTIONS.map((opt) => (

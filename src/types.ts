@@ -14,11 +14,14 @@ export interface EligibilityCriterion {
   expected: string;
   actual: string;
   note?: string;
+  evidence?: string;
 }
 
 export interface EligibilityResult {
   slug: string;
   status: "eligible" | "ineligible" | "needs_info";
+  match_label?: "potential_match" | "more_info_needed" | "does_not_meet_condition" | "official_verification_required";
+  is_blank_profile?: boolean;
   met_count: number;
   total_rules: number;
   score: number;
@@ -26,6 +29,7 @@ export interface EligibilityResult {
   satisfied_conditions?: string[];
   missing_conditions?: string[];
   rejection_reasons?: string[];
+  follow_up_questions?: string[];
   criteria: EligibilityCriterion[];
   summary: string;
 }
@@ -135,6 +139,8 @@ export interface Scheme {
   translation_status?: "native" | "translated" | "original_only";
   language?: Lang;
   benefit_amount: string;
+  benefit_info?: BenefitInfo;
+  link_info?: SchemeLinkInfo;
   eligibility_summary: string;
   eligibility_groups?: string[];
   documents_required: string[];
@@ -154,6 +160,35 @@ export interface Scheme {
   eligibility?: EligibilityResult | null;
   checklist_completed?: number;
   checklist_total?: number;
+}
+
+export interface BenefitInfo {
+  display: string;
+  type: "cash" | "range" | "multi_tier" | "percentage" | "foreign_currency" | "non_monetary" | "unspecified";
+  frequency?: "monthly" | "annual" | "one_time" | "per_semester" | "unspecified";
+  min_amount?: number;
+  max_amount?: number;
+  currency?: string;
+  is_range: boolean;
+  is_multi_tier: boolean;
+  raw_excerpt?: string;
+}
+
+export type SchemeLinkType =
+  | "direct_portal"
+  | "official_website"
+  | "scheme_info_page"
+  | "offline"
+  | "unavailable"
+  | "closed";
+
+export interface SchemeLinkInfo {
+  link_type: SchemeLinkType;
+  url: string;
+  is_direct_apply: boolean;
+  label_en: string;
+  label_hi: string;
+  label_bn: string;
 }
 
 export interface Category {
@@ -369,7 +404,11 @@ export interface DiagnosisResult {
   documents_to_prepare: string[];
   appeal_draft: string;
   official_link: string;
+  official_link_label?: "official_portal" | "scheme_info_page" | "general_portal";
   matched_scheme_slug?: string;
+  scheme_identification_status?: "confirmed" | "multiple_matches" | "unknown";
+  possible_matches?: { slug: string; title: string; state_or_ministry: string }[];
+  identification_note?: string;
 }
 
 export interface SchemeReview {
@@ -551,6 +590,10 @@ export interface SmartChecklistDocument {
   why_required: string;
   requirement_level: DocumentRequirementLevel;
   status: DocumentStatus;
+  document_category?: "certificate" | "identity" | "financial" | "contact_info" | "academic" | "application_form" | "other";
+  application_stage?: "fresh" | "renewal" | "post_approval" | "both";
+  condition_applicability?: string;
+  alternatives?: string[];
   validity_or_format?: string;
   issuing_authority: string;
   where_to_obtain: string;
@@ -582,6 +625,9 @@ export interface SmartChecklistPayload {
   application_steps: string[];
   has_raw_documents: boolean;
   documents: SmartChecklistDocument[];
+  extraction_warnings?: string[];
+  has_unresolved_requirements?: boolean;
+  list_completeness?: "reviewed" | "partial_unverified" | "missing_source";
   profile_used: boolean;
   profile_summary: Record<string, string>;
   generated_at: string;
@@ -622,6 +668,7 @@ export interface SavedSmartChecklist {
   na_count: number;
   verify_count: number;
   progress_percent: number;
+  list_incomplete?: boolean;
   saved_at: string;
   updated_at: string;
 }
@@ -837,6 +884,26 @@ export interface CompatibilityCheckFactor {
   detail: string;
 }
 
+export type SeparatedCompatibilityStatus =
+  | "appears_permitted"
+  | "restricted"
+  | "conditional"
+  | "insufficient_information"
+  | "conflicting_information"
+  | "individual_eligibility_unknown";
+
+export interface CompatibilityDecision {
+  status: SeparatedCompatibilityStatus;
+  title: string;
+  explanation: string;
+  scope: string;
+  source_excerpt: string;
+  source_url: string;
+  verification_status: "verified_record" | "partial_record" | "unverified_record";
+  uncertainty_note: string;
+  next_action: string;
+}
+
 export interface CompatibilitySchemeEligibility {
   slug: string;
   short_label: string;
@@ -856,6 +923,9 @@ export interface CompatibilitySchemeEligibility {
   permission_excerpt: string;
   declaration_required: boolean;
   declaration_excerpt: string;
+  has_application_bar?: boolean;
+  application_bar_excerpt?: string;
+  has_exclusions_text?: boolean;
 }
 
 export interface CompatibilityExcerpt {
@@ -875,6 +945,9 @@ export interface SchemeCompatibilityResult {
   outcome_title: string;
   simple_explanation: string;
   warning_banner: string;
+  application_submission?: CompatibilityDecision;
+  benefit_receipt?: CompatibilityDecision;
+  before_accepting_checks?: string[];
   factors: CompatibilityCheckFactor[];
   schemes: CompatibilitySchemeEligibility[];
   additional_checks: string[];

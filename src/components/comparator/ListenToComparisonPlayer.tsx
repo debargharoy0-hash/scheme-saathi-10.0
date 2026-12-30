@@ -519,7 +519,7 @@ export function ListenToComparisonPlayer({
   );
 
   const fetchScript = useCallback(
-    async (targetLang: Lang, autoPlayAfterLoad: boolean) => {
+    async (targetLang: Lang, autoPlayAfterLoad: boolean, useAi = autoPlayAfterLoad) => {
       if (slugs.length < 2) return null;
       teardownPlayback();
       setStatus("loading_script");
@@ -535,7 +535,7 @@ export function ListenToComparisonPlayer({
           "/api/comparator/voice-script",
           {
             method: "POST",
-            body: JSON.stringify({ slugs, lang: targetLang }),
+            body: JSON.stringify({ slugs, lang: targetLang, use_ai: useAi }),
             signal: controller.signal,
           }
         );
@@ -561,6 +561,7 @@ export function ListenToComparisonPlayer({
   );
 
   // Refresh script whenever compared schemes or chosen voice language change
+  // Only request Gemini polishing when the user explicitly triggers playback (saves daily quota).
   useEffect(() => {
     const schemesChanged = lastSlugsKeyRef.current !== slugsKey;
     lastSlugsKeyRef.current = slugsKey;
@@ -572,7 +573,7 @@ export function ListenToComparisonPlayer({
       setScript(null);
       audioCacheRef.current.clear();
     }
-    void fetchScript(voiceLang, shouldAutoPlay);
+    void fetchScript(voiceLang, shouldAutoPlay, shouldAutoPlay);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slugsKey, voiceLang]);
 

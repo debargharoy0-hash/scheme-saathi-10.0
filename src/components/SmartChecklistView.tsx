@@ -37,7 +37,7 @@ import type {
   User,
 } from "../types";
 import { exportSmartChecklistsToPdf } from "../utils/checklistPdf";
-import { isSafeExternalHref } from "../utils/urls";
+import { formatVerifiedDate, getSchemeLinkLabel, isSafeExternalHref } from "../utils/urls";
 import { DocumentAiDrawer } from "./checklist/DocumentAiDrawer";
 import { DocumentIcon } from "./checklist/DocumentIcon";
 import { DocumentInfoModal } from "./checklist/DocumentInfoModal";
@@ -105,7 +105,14 @@ function computeStats(
   // Only applicable, confirmed documents (Available + Pending) enter the progress denominator.
   // Not Applicable and Needs Verification are never counted as completed.
   const denominator = available + pending;
-  const progress = denominator > 0 ? Math.round((available / denominator) * 100) : 0;
+  const progress = denominator > 0 ? Math.max(0, Math.min(100, Math.round((available / denominator) * 100))) : 0;
+  const listIncomplete =
+    Boolean(checklist.has_unresolved_requirements) ||
+    checklist.list_completeness === "missing_source" ||
+    checklist.list_completeness === "partial_unverified" ||
+    !checklist.has_raw_documents ||
+    verify > 0 ||
+    denominator === 0;
   return {
     total,
     available,
@@ -113,6 +120,8 @@ function computeStats(
     na,
     verify,
     progress,
+    denominator,
+    listIncomplete,
     mandatoryTotal,
     mandatoryAvailable,
     mandatoryPending,
@@ -282,6 +291,8 @@ export function SmartChecklistView({
             na: 0,
             verify: 0,
             progress: 0,
+            denominator: 0,
+            listIncomplete: false,
             mandatoryTotal: 0,
             mandatoryAvailable: 0,
             mandatoryPending: 0,
@@ -304,6 +315,14 @@ export function SmartChecklistView({
   };
 
   const handleUpdateStatus = (schemeSlug: string, docId: string, status: DocumentStatus) => {
+    if (status === "not_applicable") {
+      const targetDoc = checklists
+        .find((c) => c.scheme_slug === schemeSlug)
+        ?.documents.find((d) => d.id === docId);
+      if (targetDoc && targetDoc.requirement_level === "mandatory") {
+        flashToast(t(lang, "checklist.mandatory_na_warning"));
+      }
+    }
     setStatusesBySlug((prev) => ({
       ...prev,
       [schemeSlug]: {
@@ -332,6 +351,7 @@ export function SmartChecklistView({
               pending_count: stats.pending,
               na_count: stats.na,
               verify_count: stats.verify,
+              list_incomplete: stats.listIncomplete,
             }),
           }
         );
@@ -363,6 +383,7 @@ export function SmartChecklistView({
       na_count: stats.na,
       verify_count: stats.verify,
       progress_percent: stats.progress,
+      list_incomplete: stats.listIncomplete,
       saved_at: now,
       updated_at: now,
     };
@@ -453,7 +474,7 @@ export function SmartChecklistView({
             </h1>
             <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-200 sm:text-base">
               Applying for a government scheme can be confusing when you don&apos;t know which documents are required.
-              Scheme Sathi&apos;s Smart Document Checklist helps you identify, organize and track the documents needed
+              SchemeSaathi&apos;s Smart Document Checklist helps you identify, organize and track the documents needed
               for your selected government scheme. Get a personalized checklist, understand why each document is
               required, and prepare everything before starting your application.
             </p>
@@ -855,7 +876,12 @@ export function SmartChecklistView({
                     {activeChecklist.ministry}
                   </span>
                   <span className="text-xs text-ink-muted">
-                    · Checked {activeChecklist.checked_at}
+                    · {(() => {
+                      const d = formatVerifiedDate(activeChecklist.checked_at, lang);
+                      return d
+                        ? t(lang, "checklist.checked_date", { date: d })
+                        : t(lang, "checklist.verification_pending");
+                    })()}
                   </span>
                 </div>
                 <h2 className="mt-2 font-display text-xl font-bold text-ink sm:text-2xl">
@@ -924,15 +950,43 @@ export function SmartChecklistView({
                   Overall Preparation Progress
                 </span>
                 <span className="text-ink-muted tabular-nums">
-                  {activeStats.available} of {activeStats.available + activeStats.pending} applicable confirmed documents ready (N/A &amp; unverified excluded)
+                  {activeStats.listIncomplete
+                    ? t(lang, "checklist.incomplete_summary", {
+                        ready: String(activeStats.available),
+                        total: String(activeStats.denominator),
+                      })
+                    : t(lang, "checklist.complete_summary", {
+                        ready: String(activeStats.available),
+                        total: String(activeStats.denominator),
+                      })}
                 </span>
               </div>
               <div className="h-3 overflow-hidden rounded-full bg-surface-muted">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-[#2563EB] to-[#059669] transition-all duration-500 ease-out"
+                  className={`h-full rounded-full transition-all duration-500 ease-out ${
+                    activeStats.listIncomplete
+                      ? "bg-gradient-to-r from-[#2563EB] to-amber-500"
+                      : "bg-gradient-to-r from-[#2563EB] to-[#059669]"
+                  }`}
                   style={{ width: `${activeStats.progress}%` }}
                 />
               </div>
+              {activeStats.listIncomplete && (
+                <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">{t(lang, "checklist.incomplete_warning_title")}</p>
+                    <p>{t(lang, "checklist.incomplete_warning_body")}</p>
+                    {activeChecklist.extraction_warnings && activeChecklist.extraction_warnings.length > 0 && (
+                      <ul className="list-disc pl-4 space-y-0.5 text-[11px] opacity-90">
+                        {activeChecklist.extraction_warnings.map((w, i) => (
+                          <li key={i}>{w}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* 10. Action Toolbar */}
@@ -976,25 +1030,27 @@ export function SmartChecklistView({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-semibold text-ink hover:border-hairline-strong cursor-pointer"
                 >
                   <Printer className="h-3.5 w-3.5" aria-hidden="true" />
-                  Print Checklist
+                  {lang === "hi" ? "चेकलिस्ट प्रिंट करें" : lang === "bn" ? "চেকলিস্ট প্রিন্ট করুন" : "Print Checklist"}
                 </button>
 
                 {confirmResetSlug === activeChecklist.scheme_slug ? (
                   <div className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs">
-                    <span className="font-semibold text-red-700 dark:text-red-300">Reset all?</span>
+                    <span className="font-semibold text-red-700 dark:text-red-300">
+                      {lang === "hi" ? "सभी रीसेट करें?" : lang === "bn" ? "সব রিসেট করবেন?" : "Reset all?"}
+                    </span>
                     <button
                       type="button"
                       onClick={() => handleResetChecklist(activeChecklist)}
                       className="rounded bg-red-600 px-2 py-0.5 font-semibold text-white cursor-pointer"
                     >
-                      Yes
+                      {lang === "hi" ? "हाँ" : lang === "bn" ? "হ্যাঁ" : "Yes"}
                     </button>
                     <button
                       type="button"
                       onClick={() => setConfirmResetSlug(null)}
                       className="font-medium text-ink-secondary cursor-pointer"
                     >
-                      Cancel
+                      {lang === "hi" ? "रद्द करें" : lang === "bn" ? "বাতিল" : "Cancel"}
                     </button>
                   </div>
                 ) : (
@@ -1080,6 +1136,22 @@ export function SmartChecklistView({
                         <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${reqBadge.className}`}>
                           {reqBadge.label}
                         </span>
+                        {doc.document_category === "contact_info" && (
+                          <span className="inline-flex items-center rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                            {t(lang, "checklist.contact_info_badge")}
+                          </span>
+                        )}
+                        {doc.application_stage && (
+                          <span className="inline-flex items-center rounded-md border border-slate-500/20 bg-slate-500/10 px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-300">
+                            {doc.application_stage === "fresh"
+                              ? t(lang, "checklist.stage_fresh")
+                              : doc.application_stage === "renewal"
+                                ? t(lang, "checklist.stage_renewal")
+                                : doc.application_stage === "post_approval"
+                                  ? t(lang, "checklist.stage_post_approval")
+                                  : t(lang, "checklist.stage_both")}
+                          </span>
+                        )}
                         {doc.profile_matched && (
                           <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/20 bg-blue-500/8 px-2 py-0.5 text-[10px] font-semibold text-[#2563EB] dark:text-blue-300">
                             <UserCheck className="h-3 w-3" aria-hidden="true" />
@@ -1233,7 +1305,7 @@ export function SmartChecklistView({
                     rel="noopener noreferrer"
                     className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#059669] px-6 py-3.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-600"
                   >
-                    {t(lang, "checklist.proceed_official")}
+                    {getSchemeLinkLabel(activeChecklist.apply_url || activeChecklist.source_url, lang)}
                     <ExternalLink className="h-4 w-4" aria-hidden="true" />
                   </a>
                 )}
@@ -1244,7 +1316,12 @@ export function SmartChecklistView({
                     rel="noopener noreferrer"
                     className="text-xs text-blue-200 underline underline-offset-2 hover:text-white"
                   >
-                    {t(lang, "checklist.view_source", { date: activeChecklist.checked_at })}
+                    {(() => {
+                      const d = formatVerifiedDate(activeChecklist.checked_at, lang);
+                      return d
+                        ? t(lang, "checklist.view_source", { date: d })
+                        : getSchemeLinkLabel(activeChecklist.source_url, lang);
+                    })()}
                   </a>
                 )}
               </div>

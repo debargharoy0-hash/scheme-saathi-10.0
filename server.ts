@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
-import { computeProfileCompletion, evaluateEligibility } from "./server/eligibility.ts";
+import { computeProfileCompletion, evaluateEligibility, isProfileEmpty } from "./server/eligibility.ts";
 import {
   GeminiApiError,
   analyzeSchemeComparisonWithGemini,
@@ -13,6 +13,7 @@ import {
   extractDocumentTextWithGemini,
   generateSchemeChat,
   generateVoiceExplanationScriptWithGemini,
+  isGeminiModelCoolingDown,
   resolveActiveGeminiConfig,
   sanitizeBase64Payload,
   setAiConfigProvider,
@@ -41,14 +42,20 @@ import {
 } from "./server/assistantIntent.ts";
 import {
   buildOutOfScopeOrEmptyReply,
+  canAnswerConceptLocally,
+  classifyOfficialLink,
   diagnoseRejectionLocally,
   generateLocalSchemeChat,
+  identifySchemeFromNotice,
+  matchRejectionPattern,
 } from "./server/localFallback.ts";
 import {
   applyLocalizedOverlay,
+  computeSchemeSourceHash,
   getSchemeTranslation,
   getTranslationStats,
   hasNonLatinScript,
+  preservesCriticalFacts,
   saveCardTranslation,
   saveFullTranslation,
   type StoredSchemeCardTranslation,
@@ -428,7 +435,7 @@ app.get("/api/health", (_req, res) => {
     ai_configured: isAiConfigured(),
     ai_model: aiCfg.model,
     persistent_document_key: hasPersistentDocumentKey(),
-    checked_at: "2026-12-28",
+    checked_at: null,
   });
 });
 
@@ -620,10 +627,22 @@ app.post("/api/quick-search", rateLimit(40), (req, res) => {
   if (typeof incoming.state === "string" && incoming.state.trim()) {
     cleaned.state = incoming.state.trim();
   }
+  if (typeof incoming.district === "string" && incoming.district.trim()) {
+    cleaned.district = incoming.district.trim().slice(0, 80);
+  }
   if (["rural", "urban"].includes(String(incoming.residence))) {
     cleaned.residence = incoming.residence as CitizenProfile["residence"];
   }
-  const occs = ["farmer", "artisan_vendor", "salaried", "self_employed", "student", "homemaker", "unemployed"];
+  if (["individual", "institution", "organization"].includes(String(incoming.applicant_type))) {
+    cleaned.applicant_type = incoming.applicant_type as CitizenProfile["applicant_type"];
+  }
+  if (["indian", "foreign"].includes(String(incoming.nationality))) {
+    cleaned.nationality = incoming.nationality as CitizenProfile["nationality"];
+  }
+  if (typeof incoming.is_government_employee === "boolean") {
+    cleaned.is_government_employee = incoming.is_government_employee;
+  }
+  const occs = ["farmer", "artisan_vendor", "salaried", "private_employee", "government_employee", "self_employed", "student", "homemaker", "unemployed", "business_owner", "daily_wage_worker", "other"];
   if (occs.includes(String(incoming.occupation))) {
     cleaned.occupation = incoming.occupation as CitizenProfile["occupation"];
   }
@@ -647,13 +666,24 @@ app.post("/api/quick-search", rateLimit(40), (req, res) => {
     return;
   }
 
+  const blankProfile = isProfileEmpty(cleaned);
   const rank = { eligible: 0, needs_info: 1, ineligible: 2 };
   const evaluated = getCombinedActiveSchemes()
     .map((s) => ({
       scheme: s,
       eligibility: evaluateEligibility(s, cleaned, lang),
     }))
-    .sort((a, b) => rank[a.eligibility.status] - rank[b.eligibility.status] || b.eligibility.score - a.eligibility.score);
+    .sort((a, b) => {
+      const statusDiff = rank[a.eligibility.status] - rank[b.eligibility.status];
+      if (statusDiff !== 0) return statusDiff;
+      const metDiff = b.eligibility.met_count - a.eligibility.met_count;
+      if (metDiff !== 0) return metDiff;
+      const scoreDiff = b.eligibility.score - a.eligibility.score;
+      if (scoreDiff !== 0) return scoreDiff;
+      const aUnres = a.scheme.rule_coverage?.unresolved_conditions.length || 0;
+      const bUnres = b.scheme.rule_coverage?.unresolved_conditions.length || 0;
+      return aUnres - bUnres;
+    });
 
   const counts = {
     eligible: evaluated.filter((r) => r.eligibility.status === "eligible").length,
@@ -670,6 +700,7 @@ app.post("/api/quick-search", rateLimit(40), (req, res) => {
   res.json({
     results,
     counts,
+    is_blank_profile: blankProfile,
     total_evaluated: evaluated.length,
   });
 });
@@ -1117,6 +1148,16 @@ app.get("/api/schemes/translation-stats", (_req, res) => {
   });
 });
 
+const inFlightCardTranslations = new Map<string, Promise<StoredSchemeCardTranslation | null>>();
+
+function chunkArray<T>(arr: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) {
+    out.push(arr.slice(i, i + size));
+  }
+  return out;
+}
+
 app.post("/api/schemes/translate-batch", rateLimit(30), requireCsrf, async (req, res) => {
   const targetLang = normalizeLang(req.body?.lang);
   const rawSlugs = Array.isArray(req.body?.slugs) ? req.body.slugs : [];
@@ -1129,16 +1170,32 @@ app.post("/api/schemes/translate-batch", rateLimit(30), requireCsrf, async (req,
   ).slice(0, 20);
 
   if (targetLang === "en" || slugs.length === 0) {
-    res.json({ translations: {}, lang: targetLang, translated_count: 0, cached_count: 0 });
+    res.json({
+      translations: {},
+      lang: targetLang,
+      partial: false,
+      translated_count: 0,
+      cached_count: 0,
+      failed_count: 0,
+      fallback_slugs: [],
+    });
     return;
   }
 
   const translations: Record<string, StoredSchemeCardTranslation> = {};
-  const missing: SchemeRecord[] = [];
+  const missing: { scheme: SchemeRecord; sourceHash: string }[] = [];
+  const pendingPromises: Promise<void>[] = [];
   let cachedCount = 0;
+  const fallbackSlugs: string[] = [];
 
   for (const slug of slugs) {
-    const existing = getSchemeTranslation(slug, targetLang);
+    const scheme = findCatalogScheme(slug);
+    if (!scheme || !scheme.active) {
+      fallbackSlugs.push(slug);
+      continue;
+    }
+    const sourceHash = computeSchemeSourceHash(scheme);
+    const existing = getSchemeTranslation(slug, targetLang, { expectedSourceHash: sourceHash });
     if (existing?.title && hasNonLatinScript(existing.title, targetLang)) {
       translations[slug] = {
         title: existing.title,
@@ -1152,63 +1209,127 @@ app.post("/api/schemes/translate-batch", rateLimit(30), requireCsrf, async (req,
       cachedCount += 1;
       continue;
     }
-    const scheme = findCatalogScheme(slug);
-    if (scheme && scheme.active) {
-      missing.push(scheme);
+    const inflightKey = `${targetLang}:${slug}:${sourceHash}`;
+    const inflight = inFlightCardTranslations.get(inflightKey);
+    if (inflight) {
+      pendingPromises.push(
+        inflight.then((data) => {
+          if (data?.title && hasNonLatinScript(data.title, targetLang)) {
+            translations[slug] = data;
+          } else {
+            fallbackSlugs.push(slug);
+          }
+        })
+      );
+      continue;
     }
+    missing.push({ scheme, sourceHash });
   }
 
-  if (missing.length > 0) {
-    const aiConfigured = isAiConfigured();
-    if (!aiConfigured) {
-      res.json({
-        translations,
-        lang: targetLang,
-        translated_count: 0,
-        cached_count: cachedCount,
-        missing_count: missing.length,
-        ai_configured: false,
-      });
-      return;
-    }
-    try {
-      const newlyTranslated = await translateSchemeCardsBatchWithGemini({
-        schemes: missing,
-        lang: targetLang,
-      });
-      for (const [slug, data] of Object.entries(newlyTranslated)) {
-        saveCardTranslation(slug, targetLang, data);
-        translations[slug] = data;
+  let translatedCount = 0;
+  let lastError = "";
+  const aiConfigured = isAiConfigured();
+  const cooling = aiConfigured ? isGeminiModelCoolingDown() : { cooling: false };
+
+  if (missing.length > 0 && aiConfigured && !cooling.cooling) {
+    const chunks = chunkArray(missing, 5);
+    const maxConcurrency = 2;
+    let chunkIndex = 0;
+
+    const runChunk = async (chunk: { scheme: SchemeRecord; sourceHash: string }[]) => {
+      const resolvers = new Map<string, (val: StoredSchemeCardTranslation | null) => void>();
+      for (const item of chunk) {
+        const key = `${targetLang}:${item.scheme.slug}:${item.sourceHash}`;
+        const p = new Promise<StoredSchemeCardTranslation | null>((resolve) => {
+          resolvers.set(item.scheme.slug, resolve);
+        });
+        inFlightCardTranslations.set(key, p);
       }
-      res.json({
-        translations,
-        lang: targetLang,
-        translated_count: Object.keys(newlyTranslated).length,
-        cached_count: cachedCount,
-        ai_configured: true,
-      });
-      return;
-    } catch (err) {
-      // Return whatever cached items we already have alongside the error notice
-      const status = cachedCount > 0 ? 200 : err instanceof GeminiApiError ? err.httpStatus : 502;
-      res.status(status).json({
-        translations,
-        lang: targetLang,
-        translated_count: 0,
-        cached_count: cachedCount,
-        ai_configured: true,
-        error: err instanceof Error ? err.message : "Batch translation is currently unavailable.",
-      });
-      return;
+
+      try {
+        if (isGeminiModelCoolingDown().cooling) {
+          throw new Error("Live translation is temporarily paused due to API rate limits.");
+        }
+        const newlyTranslated = await translateSchemeCardsBatchWithGemini({
+          schemes: chunk.map((c) => c.scheme),
+          lang: targetLang,
+        });
+        for (const item of chunk) {
+          const slug = item.scheme.slug;
+          const data = newlyTranslated[slug];
+          if (data?.title && hasNonLatinScript(data.title, targetLang)) {
+            const benefitFactCheck = preservesCriticalFacts(
+              item.scheme.benefit_amount || "",
+              data.benefit_amount || "",
+              targetLang
+            );
+            const eligFactCheck = preservesCriticalFacts(
+              item.scheme.eligibility_summary || "",
+              data.eligibility_summary || "",
+              targetLang
+            );
+            const safeData: StoredSchemeCardTranslation = {
+              ...data,
+              // Keep English field individually if critical URLs, numbers, or negations were dropped
+              benefit_amount: benefitFactCheck.ok
+                ? data.benefit_amount || item.scheme.benefit_amount
+                : item.scheme.benefit_amount,
+              eligibility_summary: eligFactCheck.ok
+                ? data.eligibility_summary || item.scheme.eligibility_summary
+                : item.scheme.eligibility_summary,
+              source_hash: item.sourceHash,
+            };
+            saveCardTranslation(slug, targetLang, safeData);
+            translations[slug] = safeData;
+            translatedCount += 1;
+            resolvers.get(slug)?.(safeData);
+          } else {
+            fallbackSlugs.push(slug);
+            resolvers.get(slug)?.(null);
+          }
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "Live translation is currently unavailable.";
+        for (const item of chunk) {
+          fallbackSlugs.push(item.scheme.slug);
+          resolvers.get(item.scheme.slug)?.(null);
+        }
+      } finally {
+        for (const item of chunk) {
+          inFlightCardTranslations.delete(`${targetLang}:${item.scheme.slug}:${item.sourceHash}`);
+        }
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(maxConcurrency, chunks.length) }, async () => {
+      while (chunkIndex < chunks.length) {
+        const idx = chunkIndex++;
+        await runChunk(chunks[idx]);
+      }
+    });
+    await Promise.all(workers);
+  } else if (missing.length > 0) {
+    for (const item of missing) fallbackSlugs.push(item.scheme.slug);
+    if (cooling.cooling) {
+      lastError = "Live translation is temporarily paused due to API rate limits. Showing English text.";
     }
   }
 
+  if (pendingPromises.length > 0) {
+    await Promise.all(pendingPromises);
+  }
+
+  const uniqueFallbacks = Array.from(new Set(fallbackSlugs));
   res.json({
     translations,
     lang: targetLang,
-    translated_count: 0,
+    partial: uniqueFallbacks.length > 0 && Object.keys(translations).length > 0,
+    translated_count: translatedCount,
     cached_count: cachedCount,
-    ai_configured: isAiConfigured(),
+    failed_count: uniqueFallbacks.length,
+    fallback_slugs: uniqueFallbacks,
+    ai_configured: aiConfigured,
+    ...(lastError ? { error: lastError } : {}),
   });
 });
 
@@ -1908,15 +2029,21 @@ app.put("/api/smart-checklists/saved", requireAuth, requireCsrf, (req: AuthedReq
 
   const statuses = sanitizeStatuses(req.body?.statuses);
   const notes = sanitizeNotes(req.body?.notes);
-  const counts = {
-    total: Number(req.body?.total_count || 0),
-    available: Number(req.body?.available_count || 0),
-    pending: Number(req.body?.pending_count || 0),
-    na: Number(req.body?.na_count || 0),
-    verify: Number(req.body?.verify_count || 0),
+  const safeCount = (v: unknown) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
   };
+  const counts = {
+    total: safeCount(req.body?.total_count),
+    available: safeCount(req.body?.available_count),
+    pending: safeCount(req.body?.pending_count),
+    na: safeCount(req.body?.na_count),
+    verify: safeCount(req.body?.verify_count),
+  };
+  const listIncomplete = Boolean(req.body?.list_incomplete) || counts.verify > 0 || counts.total === 0;
   const denominator = Math.max(0, counts.available + counts.pending);
-  const progress = denominator > 0 ? Math.round((counts.available / denominator) * 100) : 0;
+  const rawProgress = denominator > 0 ? Math.round((counts.available / denominator) * 100) : 0;
+  const progress = Math.max(0, Math.min(100, Number.isFinite(rawProgress) ? rawProgress : 0));
 
   const db = getDb();
   if (!db.smart_checklists) db.smart_checklists = {};
@@ -1935,12 +2062,13 @@ app.put("/api/smart-checklists/saved", requireAuth, requireCsrf, (req: AuthedReq
     apply_url: scheme.apply_url,
     statuses,
     notes,
-    total_count: Math.max(0, Math.floor(counts.total)),
-    available_count: Math.max(0, Math.floor(counts.available)),
-    pending_count: Math.max(0, Math.floor(counts.pending)),
-    na_count: Math.max(0, Math.floor(counts.na)),
-    verify_count: Math.max(0, Math.floor(counts.verify)),
-    progress_percent: Math.max(0, Math.min(100, progress)),
+    total_count: counts.total,
+    available_count: counts.available,
+    pending_count: counts.pending,
+    na_count: counts.na,
+    verify_count: counts.verify,
+    progress_percent: progress,
+    list_incomplete: listIncomplete,
     saved_at: existingIdx >= 0 ? userLists[existingIdx].saved_at : now,
     updated_at: now,
   };
@@ -2108,6 +2236,16 @@ app.post("/api/comparator/compatibility", rateLimit(40), requireCsrf, (req: Auth
   });
 });
 
+const comparatorVoiceCache = new Map<
+  string,
+  {
+    sections: { id: string; order: number; title: string; text: string }[];
+    full_text: string;
+    expiresAt: number;
+  }
+>();
+const COMPARATOR_VOICE_CACHE_TTL_MS = 6 * 60 * 60_000;
+
 app.post("/api/comparator/voice-script", rateLimit(30), requireCsrf, async (req, res) => {
   const loadError = getCatalogLoadError();
   if (loadError) {
@@ -2130,11 +2268,27 @@ app.post("/api/comparator/voice-script", rateLimit(30), requireCsrf, async (req,
     return;
   }
   const lang = normalizeLang(req.body?.lang);
+  const useAi = req.body?.use_ai !== false;
   // Privacy rule: strictly build voice script from public catalog records (no user profile sent).
   const baseScript = buildComparisonVoiceScript({ schemes, lang });
   const aiConfigured = isAiConfigured();
+  const cacheKey = `${[...slugs].sort().join("|")}:${lang}`;
+  const cached = comparatorVoiceCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.json({
+      script: {
+        ...baseScript,
+        sections: cached.sections,
+        full_text: cached.full_text,
+        generated_by: "gemini" as const,
+      },
+      ai_configured: aiConfigured,
+      cached: true,
+    });
+    return;
+  }
 
-  if (aiConfigured) {
+  if (useAi && aiConfigured && !isGeminiModelCoolingDown().cooling) {
     try {
       const enhancedSections = await generateVoiceExplanationScriptWithGemini({
         sectionsDigest: baseScript.sections.map((s) => ({
@@ -2146,17 +2300,27 @@ app.post("/api/comparator/voice-script", rateLimit(30), requireCsrf, async (req,
         lang,
       });
       if (enhancedSections.length >= 6) {
+        const fullText = enhancedSections.map((s) => `${s.title}. ${s.text}`).join("\n\n");
+        if (comparatorVoiceCache.size >= 100) {
+          const oldestKey = comparatorVoiceCache.keys().next().value;
+          if (oldestKey) comparatorVoiceCache.delete(oldestKey);
+        }
+        comparatorVoiceCache.set(cacheKey, {
+          sections: enhancedSections,
+          full_text: fullText,
+          expiresAt: Date.now() + COMPARATOR_VOICE_CACHE_TTL_MS,
+        });
         const script = {
           ...baseScript,
           sections: enhancedSections,
-          full_text: enhancedSections.map((s) => `${s.title}. ${s.text}`).join("\n\n"),
+          full_text: fullText,
           generated_by: "gemini" as const,
         };
         res.json({ script, ai_configured: true });
         return;
       }
     } catch (err) {
-      console.warn("[Comparator Voice] Falling back to verified catalog script:", err instanceof Error ? err.message : err);
+      console.warn("[Comparator Voice] Using verified catalog script:", err instanceof Error ? err.message : err);
     }
   }
 
@@ -2743,11 +2907,16 @@ app.post("/api/chat", rateLimit(20), requireCsrf, async (req: AuthedRequest, res
     };
 
     trackAnalytics({ type: "ai_query", query: question, lang });
-    if (classified.isGreeting) {
+    const routeLocally =
+      classified.isGreeting ||
+      canAnswerConceptLocally(classified) ||
+      (isAiConfigured() && isGeminiModelCoolingDown().cooling);
+
+    if (routeLocally) {
       reply = generateLocalSchemeChat({
         question,
         lang,
-        schemes: [],
+        schemes: relevantSchemes,
         profile,
         history: userHistory,
         classified,
@@ -2909,37 +3078,70 @@ app.post("/api/rejection/diagnose", rateLimit(15), requireCsrf, async (req: Auth
     return;
   }
   try {
-    const matched = schemeSlug ? findCatalogScheme(schemeSlug) : undefined;
-    const candidateSchemes = matched
-      ? [matched]
-      : searchRelevantSchemesForQuery({ query: noticeText, limit: 5 });
+    const allActive = getCombinedActiveSchemes();
+    const identification = identifySchemeFromNotice({
+      noticeText,
+      explicitSlug: schemeSlug,
+      allSchemes: allActive,
+      lang,
+    });
+    const confirmedScheme = identification.status === "confirmed" ? identification.matchedScheme : undefined;
+    const confirmedList = confirmedScheme ? [confirmedScheme] : [];
+    const linkInfo = confirmedScheme
+      ? classifyOfficialLink(confirmedScheme.source_url)
+      : { url: "https://www.myscheme.gov.in", label: "general_portal" as const };
+
+    const matchedPattern = matchRejectionPattern(noticeText);
+    const shouldDiagnoseLocally =
+      !isAiConfigured() ||
+      isGeminiModelCoolingDown().cooling ||
+      (matchedPattern !== null && noticeText.length <= 600);
+
     let diagnosis;
-    if (isAiConfigured()) {
+    let diagnosisMode: "local" | "gemini" = "local";
+    if (!shouldDiagnoseLocally) {
       try {
         diagnosis = await diagnoseRejectionWithGemini({
           noticeText,
-          schemeSlug,
+          schemeSlug: confirmedScheme?.slug,
           lang,
-          schemes: candidateSchemes,
+          schemes: confirmedList,
         });
+        diagnosisMode = "gemini";
       } catch (err) {
         console.warn("[Rejection Diagnose] Gemini failed; returning local diagnosis fallback:", err instanceof Error ? err.message : err);
         diagnosis = diagnoseRejectionLocally({
           noticeText,
-          schemeSlug,
+          schemeSlug: confirmedScheme?.slug,
           lang,
-          schemes: candidateSchemes,
+          schemes: confirmedList,
+          identification,
         });
+        diagnosisMode = "local";
       }
     } else {
       diagnosis = diagnoseRejectionLocally({
         noticeText,
-        schemeSlug,
+        schemeSlug: confirmedScheme?.slug,
         lang,
-        schemes: candidateSchemes,
+        schemes: confirmedList,
+        identification,
       });
+      diagnosisMode = "local";
     }
-    res.json({ diagnosis });
+
+    res.json({
+      mode: diagnosisMode,
+      diagnosis: {
+        ...diagnosis,
+        matched_scheme_slug: confirmedScheme?.slug,
+        official_link: linkInfo.url,
+        official_link_label: linkInfo.label,
+        scheme_identification_status: identification.status,
+        possible_matches: identification.possibleMatches.length > 0 ? identification.possibleMatches : undefined,
+        identification_note: identification.identificationNote,
+      },
+    });
   } catch (err) {
     const status = err instanceof GeminiApiError ? err.httpStatus : 502;
     res.status(status).json({

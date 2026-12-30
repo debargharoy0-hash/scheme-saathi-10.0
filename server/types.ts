@@ -6,13 +6,57 @@ export interface LocalizedText {
   bn: string;
 }
 
+export type ApplicantType =
+  | "individual"
+  | "student"
+  | "farmer"
+  | "government_employee"
+  | "private_employee"
+  | "unemployed"
+  | "entrepreneur"
+  | "research_scholar"
+  | "senior_citizen"
+  | "person_with_disability"
+  | "self_help_group"
+  | "institution"
+  | "organization"
+  | "ngo"
+  | "startup"
+  | "msme"
+  | "government_department"
+  | "unknown";
+
+export type RuleCoverageStatus =
+  | "sufficiently_structured"
+  | "partially_structured"
+  | "insufficient_information"
+  | "manual_review_required";
+
+export interface RuleCoverage {
+  applicant_type: ApplicantType;
+  applicant_type_known: boolean;
+  mandatory_rules_extracted: number;
+  optional_rules_extracted: number;
+  unresolved_conditions: string[];
+  has_exclusions: boolean;
+  exclusion_review_status: "none_listed" | "requires_review" | "parsed";
+  evidence_available: boolean;
+  coverage_status: RuleCoverageStatus;
+  review_required: boolean;
+  state_only: boolean;
+  non_indian_only?: boolean;
+  institution_only?: boolean;
+  govt_employee_only?: boolean;
+}
+
 export interface EligibilityRule {
   field: string;
   label: string;
-  op: "eq" | "in" | "gte" | "lte" | "bool";
+  op: "eq" | "in" | "gte" | "lte" | "gt" | "lt" | "bool";
   value: string | number | boolean | string[];
   required: boolean;
   note?: string;
+  evidence?: string;
 }
 
 export type AdminRole = "super_admin" | "scheme_manager" | "content_manager" | "ai_manager" | "viewer";
@@ -51,9 +95,14 @@ export interface SchemeRecord {
   summary: LocalizedText;
   benefit: LocalizedText;
   benefit_amount: string;
+  benefit_info?: BenefitInfo;
+  link_info?: SchemeLinkInfo;
   eligibility_summary: string;
   eligibility_rules: EligibilityRule[];
   eligibility_groups?: string[];
+  applicant_type?: ApplicantType;
+  beneficiary_type?: string;
+  rule_coverage?: RuleCoverage;
   documents_required: string[];
   optional_documents?: string[];
   conditions_full?: string;
@@ -68,6 +117,35 @@ export interface SchemeRecord {
   how_to_apply_full?: string;
   important_instructions?: string;
   explore_categories?: string[];
+}
+
+export interface BenefitInfo {
+  display: string;
+  type: "cash" | "range" | "multi_tier" | "percentage" | "foreign_currency" | "non_monetary" | "unspecified";
+  frequency?: "monthly" | "annual" | "one_time" | "per_semester" | "unspecified";
+  min_amount?: number;
+  max_amount?: number;
+  currency?: string;
+  is_range: boolean;
+  is_multi_tier: boolean;
+  raw_excerpt?: string;
+}
+
+export type SchemeLinkType =
+  | "direct_portal"
+  | "official_website"
+  | "scheme_info_page"
+  | "offline"
+  | "unavailable"
+  | "closed";
+
+export interface SchemeLinkInfo {
+  link_type: SchemeLinkType;
+  url: string;
+  is_direct_apply: boolean;
+  label_en: string;
+  label_hi: string;
+  label_bn: string;
 }
 
 export interface CategoryRecord {
@@ -103,6 +181,8 @@ export interface SessionRecord {
 }
 
 export interface CitizenProfile {
+  applicant_type?: "individual" | "institution" | "organization";
+  nationality?: "indian" | "foreign" | "prefer_not_to_say";
   age?: number;
   gender?: "female" | "male" | "other" | "prefer_not_to_say";
   state?: string;
@@ -152,6 +232,12 @@ export interface CitizenProfile {
     | "unemployed"
     | "other";
   marital_status?: "single" | "married" | "widowed" | "divorced" | "other" | "prefer_not_to_say";
+  is_government_employee?: boolean;
+  existing_scholarship?: boolean;
+  qualifying_percentage?: number;
+  qualifying_percentile?: number;
+  work_experience_years?: number;
+  institution_existence_years?: number;
   chatbot_profile_consent?: boolean;
   owns_cultivable_land?: boolean;
   has_pucca_house?: boolean;
@@ -472,6 +558,10 @@ export interface SmartChecklistDocument {
   why_required: string;
   requirement_level: DocumentRequirementLevel;
   status: DocumentStatus;
+  document_category?: "certificate" | "identity" | "financial" | "contact_info" | "academic" | "application_form" | "other";
+  application_stage?: "fresh" | "renewal" | "post_approval" | "both";
+  condition_applicability?: string;
+  alternatives?: string[];
   validity_or_format?: string;
   issuing_authority: string;
   where_to_obtain: string;
@@ -519,6 +609,9 @@ export interface SmartChecklistPayload {
   application_steps: string[];
   has_raw_documents: boolean;
   documents: SmartChecklistDocument[];
+  extraction_warnings?: string[];
+  has_unresolved_requirements?: boolean;
+  list_completeness?: "reviewed" | "partial_unverified" | "missing_source";
   profile_used: boolean;
   profile_summary: Record<string, string>;
   generated_at: string;
@@ -559,6 +652,7 @@ export interface SavedSmartChecklist {
   na_count: number;
   verify_count: number;
   progress_percent: number;
+  list_incomplete?: boolean;
   saved_at: string;
   updated_at: string;
 }
@@ -737,6 +831,26 @@ export interface CompatibilityCheckFactor {
   detail: string;
 }
 
+export type SeparatedCompatibilityStatus =
+  | "appears_permitted"
+  | "restricted"
+  | "conditional"
+  | "insufficient_information"
+  | "conflicting_information"
+  | "individual_eligibility_unknown";
+
+export interface CompatibilityDecision {
+  status: SeparatedCompatibilityStatus;
+  title: string;
+  explanation: string;
+  scope: string;
+  source_excerpt: string;
+  source_url: string;
+  verification_status: "verified_record" | "partial_record" | "unverified_record";
+  uncertainty_note: string;
+  next_action: string;
+}
+
 export interface CompatibilitySchemeEligibility {
   slug: string;
   short_label: string;
@@ -756,6 +870,9 @@ export interface CompatibilitySchemeEligibility {
   permission_excerpt: string;
   declaration_required: boolean;
   declaration_excerpt: string;
+  has_application_bar?: boolean;
+  application_bar_excerpt?: string;
+  has_exclusions_text?: boolean;
 }
 
 export interface CompatibilityExcerpt {
@@ -775,6 +892,9 @@ export interface SchemeCompatibilityResult {
   outcome_title: string;
   simple_explanation: string;
   warning_banner: string;
+  application_submission?: CompatibilityDecision;
+  benefit_receipt?: CompatibilityDecision;
+  before_accepting_checks?: string[];
   factors: CompatibilityCheckFactor[];
   schemes: CompatibilitySchemeEligibility[];
   additional_checks: string[];

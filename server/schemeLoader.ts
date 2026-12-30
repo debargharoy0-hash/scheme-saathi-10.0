@@ -1,7 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getSchemeTranslation, hasDominantScript } from "./schemeTranslations.ts";
-import type { CitizenProfile, EligibilityRule, Lang, LocalizedText, SchemeRecord } from "./types.ts";
+import type {
+  ApplicantType,
+  BenefitInfo,
+  CitizenProfile,
+  EligibilityRule,
+  Lang,
+  LocalizedText,
+  RuleCoverage,
+  SchemeLinkInfo,
+  SchemeRecord,
+} from "./types.ts";
 
 export type MaybeLocalized = string | Partial<Record<Lang, string>>;
 
@@ -442,29 +452,356 @@ function isMinistryLabel(label: string): boolean {
   );
 }
 
-function extractBenefitAmount(benefits: string, name: string): string {
-  const text = benefits || name;
-  // Look for rupee amounts (e.g. ₹6,000, ₹ 55,000/-, ₹6.25 lakhs, Rs. 10,000)
-  const rupeeMatch =
-    /(?:₹|Rs\.?\s*)\s*[\d,]+(?:\.\d+)?\s*(?:crores?|lakhs?|lacs?|thousands?|\/-)?(?:\s*(?:per\s*(?:month|year|annum|semester|family)|p\.?\s*m\.?|p\.?\s*a\.?|\/\s*(?:mo|month|yr|year)))?/i.exec(
-      text
-    );
-  if (rupeeMatch) {
-    return rupeeMatch[0].replace(/\s+/g, " ").replace(/\/-$/, "").trim();
+function parseScaledAmount(numStr: string, unitRaw?: string): number | null {
+  const num = Number(numStr.replace(/,/g, ""));
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = (unitRaw || "").toLowerCase();
+  if (unit.startsWith("crore")) return num * 10_000_000;
+  if (unit.startsWith("lakh") || unit.startsWith("lac")) return num * 100_000;
+  if (unit.startsWith("thousand")) return num * 1_000;
+  return num;
+}
+
+function formatInrCompact(val: number): string {
+  if (val >= 10_000_000) {
+    const cr = val / 10_000_000;
+    return `₹${Number.isInteger(cr) ? cr : cr.toFixed(2).replace(/\.?0+$/, "")} crore`;
   }
-  const pctMatch = /\b\d{1,3}(?:\.\d+)?%\s*(?:subsidy|grant|assistance|concession|interest\s*subvention|scholarship|discount|reimbursement)?/i.exec(
+  if (val >= 100_000) {
+    const lk = val / 100_000;
+    return `₹${Number.isInteger(lk) ? lk : lk.toFixed(2).replace(/\.?0+$/, "")} lakh`;
+  }
+  return `₹${Math.round(val).toLocaleString("en-IN")}`;
+}
+
+function detectBenefitFrequency(text: string): BenefitInfo["frequency"] {
+  if (/\b(per\s*month|p\.?\s*m\.?|monthly|\/\s*mo(?:nth)?)\b/i.test(text)) return "monthly";
+  if (/\b(per\s*(?:year|annum)|p\.?\s*a\.?|annually|annual\s*assistance|\/\s*(?:yr|year))\b/i.test(text)) return "annual";
+  if (/\b(per\s*semester|semester)\b/i.test(text)) return "per_semester";
+  if (/\b(one[\s-]*time|lump[\s-]*sum)\b/i.test(text)) return "one_time";
+  return "unspecified";
+}
+
+function frequencySuffix(freq: BenefitInfo["frequency"]): string {
+  if (freq === "monthly") return "/month";
+  if (freq === "annual") return "/year";
+  if (freq === "per_semester") return "/semester";
+  if (freq === "one_time") return " (one-time)";
+  return "";
+}
+
+export function extractBenefitInfo(benefits: string, name: string): BenefitInfo {
+  const text = String(benefits || name || "").replace(/\s+/g, " ").trim();
+  if (!text) {
+    return {
+      display: "View official benefit details",
+      type: "unspecified",
+      is_range: false,
+      is_multi_tier: false,
+    };
+  }
+
+  // Strict word boundary before Rs/INR and at least one leading digit — eliminates "farmers," -> "rs,"
+  const inrRegex = /(?:₹|\bRs\.?|\bINR)\s*(\d[\d,]*(?:\.\d+)?)\s*(crores?|lakhs?|lacs?|thousands?)?/gi;
+  const matches: { amount: number; raw: string; index: number; end: number; context: string }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = inrRegex.exec(text)) !== null) {
+    const val = parseScaledAmount(m[1], m[2]);
+    if (val === null || val < 10) continue;
+    const before = text.slice(Math.max(0, m.index - 65), m.index).toLowerCase();
+    const after = text.slice(m.index + m[0].length, m.index + m[0].length + 55).toLowerCase();
+    // Skip amounts that clearly represent application fees, deposits, citizen contributions, income ceilings, or macro scheme budgets
+    const isIncomeLimit =
+      /\b(?:annual|family|household|parental|gross|net)?\s*income\s*(?:is|of|limit|ceiling|less|below|not\s+exceed\w*|up\s*to|upto|should\s+not|must\s+not|doesn'?t\s+exceed|<=|<|from|between)?\s*(?:of\s+)?(?:up\s*to\s+|upto\s+|below\s+|less\s+than\s+|from\s+|between\s+)?$/.test(
+        before
+      ) ||
+      /\b(?:annual|family|household|income)\b[^.;:]{0,36}\b(?:up\s*to|upto|below|less\s+than|not\s+exceed\w*|limit\s+of|ceiling\s+of|from\s+(?:₹|rs\.?|inr)\s*[\d,.]+\s*(?:lakhs?|lacs?)?\s+to|between\s+(?:₹|rs\.?|inr)\s*[\d,.]+\s*(?:lakhs?|lacs?)?\s+and)\s*$/.test(
+        before
+      ) ||
+      /^\s*(?:\/-\s*)?(?:income\s+limit|annual\s+income|family\s+income|household\s+income)\b/.test(after);
+    const isFeeDepositOrContribution =
+      /\b(?:application\s+fee|registration\s+fee|exam\s+fee|processing\s+fee|security\s+deposit|earnest\s+money|minimum\s+balance|minimum\s+deposit|fine\s+of|penalty\s+of|stamp\s+duty)\b[^.;:]{0,18}$/.test(
+        before
+      ) ||
+      /\b(?:monthly|beneficiary|citizen|applicant|member|employee|worker|subscriber)\s+contribution\s+(?:of|is)?\s*$/.test(
+        before
+      ) ||
+      /^\s*(?:\/-\s*)?(?:application\s+fee|registration\s+fee|security\s+deposit|by\s+the\s+beneficiary)\b/.test(after) ||
+      /\bcontribution\s+of\s*$/.test(before) && /\bby\s+the\s+beneficiary\b/.test(text.slice(m.index, m.index + 70).toLowerCase());
+    const isMacroBudget =
+      val >= 100_000_0000 &&
+      /\b(?:corpus|outlay|budget|allocation|fund\s+size|total\s+cost\s+of\s+the\s+scheme|mission\s+cost)\b/.test(
+        `${before} ${after}`
+      );
+    if (isIncomeLimit || isFeeDepositOrContribution || isMacroBudget) continue;
+    matches.push({
+      amount: val,
+      raw: m[0].replace(/\s+/g, " ").trim(),
+      index: m.index,
+      end: m.index + m[0].length,
+      context: text.slice(Math.max(0, m.index - 25), Math.min(text.length, m.index + m[0].length + 40)),
+    });
+  }
+
+  if (matches.length > 0) {
+    const sampleWindow = text.slice(0, Math.min(text.length, 450));
+    const hasMonthly = /\b(per\s*month|p\.?\s*m\.?|monthly|\/\s*mo(?:nth)?)\b/i.test(sampleWindow);
+    const hasAnnual = /\b(per\s*(?:year|annum)|p\.?\s*a\.?|annually|annual\s*assistance|\/\s*(?:yr|year))\b/i.test(sampleWindow);
+    const freq = hasMonthly && hasAnnual ? "unspecified" : detectBenefitFrequency(sampleWindow);
+    const suffix = frequencySuffix(freq);
+    const uniqueAmounts = Array.from(new Set(matches.map((x) => x.amount))).sort((a, b) => a - b);
+
+    // Filter out tiny outlier sub-charges only if there are much larger primary amounts (>= 50x)
+    const primaryAmounts =
+      uniqueAmounts.length >= 2 && uniqueAmounts[uniqueAmounts.length - 1] >= 1000
+        ? uniqueAmounts.filter((a) => a >= 100)
+        : uniqueAmounts;
+
+    // For range/multi-tier displays, avoid stamping "/month" or "/year" onto an amount >= 100 crore (likely macro corpus mixed with grant)
+    const cleanPrimary =
+      primaryAmounts.length >= 2 && primaryAmounts[primaryAmounts.length - 1] >= 100_000_0000 && primaryAmounts[0] < 1_000_000
+        ? primaryAmounts.filter((a) => a < 100_000_0000)
+        : primaryAmounts;
+
+    if (cleanPrimary.length >= 3) {
+      const min = cleanPrimary[0];
+      const max = cleanPrimary[cleanPrimary.length - 1];
+      const rangeSuffix = freq === "monthly" && max > 50_000 ? "" : suffix;
+      return {
+        display:
+          min === max
+            ? `${formatInrCompact(min)}${rangeSuffix}`
+            : `Varies (${formatInrCompact(min)}–${formatInrCompact(max)}${rangeSuffix})`,
+        type: "multi_tier",
+        frequency: rangeSuffix ? freq : "unspecified",
+        min_amount: min,
+        max_amount: max,
+        currency: "INR",
+        is_range: min !== max,
+        is_multi_tier: true,
+        raw_excerpt: matches[0].context,
+      };
+    }
+
+    if (cleanPrimary.length === 2 && cleanPrimary[0] !== cleanPrimary[1]) {
+      const min = cleanPrimary[0];
+      const max = cleanPrimary[1];
+      const rangeSuffix = freq === "monthly" && max > 50_000 ? "" : suffix;
+      return {
+        display: `${formatInrCompact(min)}–${formatInrCompact(max)}${rangeSuffix}`,
+        type: "range",
+        frequency: rangeSuffix ? freq : "unspecified",
+        min_amount: min,
+        max_amount: max,
+        currency: "INR",
+        is_range: true,
+        is_multi_tier: false,
+        raw_excerpt: matches[0].context,
+      };
+    }
+
+    const single = cleanPrimary[0] ?? matches[0].amount;
+    return {
+      display: `${formatInrCompact(single)}${suffix}`,
+      type: "cash",
+      frequency: freq,
+      min_amount: single,
+      max_amount: single,
+      currency: "INR",
+      is_range: false,
+      is_multi_tier: false,
+      raw_excerpt: matches[0].context,
+    };
+  }
+
+  // Foreign currency support (e.g. "$12,000 CAD")
+  const fxMatch = /(\$|US\$|CAD\$?|USD|EUR|GBP|€|£)\s*(\d[\d,]*(?:\.\d+)?)\s*(CAD|USD|EUR|GBP)?/i.exec(text);
+  if (fxMatch) {
+    const val = Number(fxMatch[2].replace(/,/g, ""));
+    if (Number.isFinite(val) && val > 0) {
+      const sym = fxMatch[1].trim();
+      const code = (fxMatch[3] || "").toUpperCase();
+      const display = `${sym}${Math.round(val).toLocaleString("en-US")}${code && !sym.toUpperCase().includes(code) ? ` ${code}` : ""}`;
+      return {
+        display,
+        type: "foreign_currency",
+        min_amount: val,
+        max_amount: val,
+        currency: code || sym,
+        is_range: false,
+        is_multi_tier: false,
+        raw_excerpt: fxMatch[0],
+      };
+    }
+  }
+
+  const pctMatch = /\b(\d{1,3}(?:\.\d+)?)\s*%\s*(subsidy|grant|assistance|concession|interest\s*subvention|scholarship|discount|reimbursement)?/i.exec(
     text
   );
   if (pctMatch) {
-    return pctMatch[0].replace(/\s+/g, " ").trim();
+    const pct = Number(pctMatch[1]);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
+      return {
+        display: pctMatch[0].replace(/\s+/g, " ").trim(),
+        type: "percentage",
+        min_amount: pct,
+        max_amount: pct,
+        is_range: false,
+        is_multi_tier: false,
+        raw_excerpt: pctMatch[0],
+      };
+    }
   }
-  if (/scholarship|fellowship|stipend/i.test(text)) return "Scholarship / stipend";
-  if (/pension/i.test(text)) return "Pension support";
-  if (/loan|credit/i.test(text)) return "Loan / credit support";
-  if (/insurance|cashless|treatment|medical/i.test(text)) return "Healthcare / insurance";
-  if (/training|skill/i.test(text)) return "Training & skill support";
-  if (/subsidy|grant|financial assistance/i.test(text)) return "Financial assistance";
-  return "See details";
+
+  if (/scholarship|fellowship|stipend/i.test(text)) {
+    return { display: "Scholarship / stipend", type: "non_monetary", is_range: false, is_multi_tier: false };
+  }
+  if (/pension/i.test(text)) {
+    return { display: "Pension support", type: "non_monetary", is_range: false, is_multi_tier: false };
+  }
+  if (/loan|credit/i.test(text)) {
+    return { display: "Loan / credit support", type: "non_monetary", is_range: false, is_multi_tier: false };
+  }
+  if (/insurance|cashless|treatment|medical/i.test(text)) {
+    return { display: "Healthcare / insurance", type: "non_monetary", is_range: false, is_multi_tier: false };
+  }
+  if (/training|skill/i.test(text)) {
+    return { display: "Training & skill support", type: "non_monetary", is_range: false, is_multi_tier: false };
+  }
+  if (/subsidy|grant|financial assistance/i.test(text)) {
+    return { display: "Financial assistance", type: "non_monetary", is_range: false, is_multi_tier: false };
+  }
+  return {
+    display: "View official benefit details",
+    type: "unspecified",
+    is_range: false,
+    is_multi_tier: false,
+  };
+}
+
+export function extractBenefitAmount(benefits: string, name: string): string {
+  return extractBenefitInfo(benefits, name).display;
+}
+
+export function classifySchemeLink(opts: {
+  source_url?: string;
+  apply_url?: string;
+  how_to_apply_full?: string;
+  application_status?: "open" | "closed" | "unknown";
+}): SchemeLinkInfo {
+  if (opts.application_status === "closed") {
+    const url = isSafeHttpUrl(opts.apply_url || "") ? (opts.apply_url as string) : (isSafeHttpUrl(opts.source_url || "") ? (opts.source_url as string) : "");
+    return {
+      link_type: "closed",
+      url,
+      is_direct_apply: false,
+      label_en: "Applications currently closed",
+      label_hi: "आवेदन वर्तमान में बंद हैं",
+      label_bn: "আবেদন বর্তমানে বন্ধ রয়েছে",
+    };
+  }
+  const candidate = (opts.apply_url || opts.source_url || "").trim();
+  const applyText = (opts.how_to_apply_full || "").toLowerCase();
+  const looksOfflineOnly =
+    /\b(offline\s+only|submit\s+physically|in\s+person\s+at)\b/.test(applyText) &&
+    !/\b(online|portal|apply\s+at\s+https?|www\.)\b/.test(applyText);
+
+  if (!candidate || !isSafeHttpUrl(candidate)) {
+    return {
+      link_type: looksOfflineOnly ? "offline" : "unavailable",
+      url: "",
+      is_direct_apply: false,
+      label_en: looksOfflineOnly ? "Offline application (visit local office)" : "Official link unavailable",
+      label_hi: looksOfflineOnly ? "ऑफ़लाइन आवेदन (स्थानीय कार्यालय जाएँ)" : "आधिकारिक लिंक उपलब्ध नहीं",
+      label_bn: looksOfflineOnly ? "অফলাইন আবেদন (স্থানীয় অফিসে যান)" : "সরকারি লিঙ্ক উপলব্ধ নয়",
+    };
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+    const isMyScheme = host === "myscheme.gov.in" || host === "www.myscheme.gov.in";
+    if (isMyScheme) {
+      return {
+        link_type: "scheme_info_page",
+        url: candidate,
+        is_direct_apply: false,
+        label_en: "View on myScheme",
+        label_hi: "myScheme पर देखें",
+        label_bn: "myScheme-এ দেখুন",
+      };
+    }
+    const isGovHost = /\.(gov|nic)\.in$/i.test(host);
+    const isPortalPath = /\/(apply|portal|register|application|login|nsp|dbt|scholarships)/i.test(parsed.pathname) || /apply|portal/i.test(host);
+    if (isGovHost && isPortalPath) {
+      return {
+        link_type: "direct_portal",
+        url: candidate,
+        is_direct_apply: true,
+        label_en: "Apply on Official Portal",
+        label_hi: "आधिकारिक पोर्टल पर आवेदन करें",
+        label_bn: "সরকারি পোর্টালে আবেদন করুন",
+      };
+    }
+    return {
+      link_type: "official_website",
+      url: candidate,
+      is_direct_apply: false,
+      label_en: "Visit Official Website",
+      label_hi: "आधिकारिक वेबसाइट देखें",
+      label_bn: "সরকারি ওয়েবসাইট দেখুন",
+    };
+  } catch {
+    return {
+      link_type: "unavailable",
+      url: "",
+      is_direct_apply: false,
+      label_en: "Official link unavailable",
+      label_hi: "आधिकारिक लिंक उपलब्ध नहीं",
+      label_bn: "সরকারি লিঙ্ক উপলব্ধ নয়",
+    };
+  }
+}
+
+const DISTRICT_FALSE_POSITIVES = new Set([
+  "any", "all", "every", "the", "a", "an", "your", "their", "respective", "concerned",
+  "home", "same", "other", "state", "border", "mining", "affected", "aspirational",
+  "backward", "tribal", "rural", "urban", "selected", "identified", "notified",
+  "covered", "eligible", "nearby", "neighbouring", "neighboring", "adjacent",
+  "certain", "various", "following", "above", "below", "each", "both", "these",
+  "those", "such", "one", "two", "three", "four", "five", "six", "seven", "eight",
+  "nine", "ten", "iap", "non-iap", "naxal", "left", "wing", "hill", "coastal",
+  "programme", "program", "industries", "welfare", "education", "social", "agriculture",
+  "health", "labour", "labor", "development", "revenue", "police", "collector",
+  "magistrate", "officer", "office", "centre", "center", "level", "committee",
+  "board", "portal", "administration", "authority", "hospital", "court", "hq",
+  "headquarter", "headquarters", "head", "nodal", "employment", "exchange", "court",
+]);
+
+/**
+ * Conservatively extracts explicit applicant-district eligibility restrictions.
+ * Never flags office locations ("District Industries Centre", "District Officer")
+ * or universal phrases ("any district of the state").
+ */
+export function extractDistrictRestriction(eligText: string): string[] {
+  if (!eligText || !/\bdistrict/i.test(eligText)) return [];
+  const found = new Set<string>();
+  const patterns = [
+    /\b(?:only\s+for\s+(?:the\s+)?residents?\s+of|restricted\s+to|limited\s+to|permanent\s+residents?\s+of|applicable\s+only\s+in|applicable\s+only\s+to)\s+(?:the\s+)?([A-Za-z]+(?:\s+[A-Za-z]+)?)\s+district\b/gi,
+    /\b(?:residing|living|domiciled)\s+in\s+(?:the\s+)?([A-Za-z]+(?:\s+[A-Za-z]+)?)\s+district\b/gi,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(eligText)) !== null) {
+      const candidate = m[1].trim();
+      const lower = candidate.toLowerCase();
+      if (lower.length < 3 || DISTRICT_FALSE_POSITIVES.has(lower)) continue;
+      if (!candidate.split(/\s+/).every((tok) => /^[A-Z][a-z]+$/.test(tok))) continue;
+      if (lower.split(/\s+/).every((tok) => DISTRICT_FALSE_POSITIVES.has(tok))) continue;
+      found.add(candidate);
+    }
+  }
+  return Array.from(found);
 }
 
 function inferCategory(name: string, ministry: string, details: string): string {
@@ -603,28 +940,443 @@ function parseApplicationSteps(howToApply: string): string[] {
   return [howToApply];
 }
 
-function parseIndianRupeeCap(text: string): number | null {
-  const m = /(?:annual|family|household|parental)?\s*(?:family\s+|household\s+)?income[^.\n;]{0,60}?(?:not\s+exceed(?:ing)?|up\s*to|upto|below|less\s*than|within|maximum\s+(?:of)?|<=)\s*(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)\s*(lakh|lakhs|lac|lacs|crore|crores|thousand)?/i.exec(text);
-  if (!m) return null;
-  const num = Number(m[1].replace(/,/g, ""));
-  if (!Number.isFinite(num) || num <= 0) return null;
-  const unit = (m[2] || "").toLowerCase();
-  if (unit.startsWith("lakh") || unit.startsWith("lac")) return Math.round(num * 100000);
-  if (unit.startsWith("crore")) return Math.round(num * 10000000);
-  if (unit === "thousand") return Math.round(num * 1000);
-  if (num < 500) return null; // avoid capturing tiny non-annual figures
-  return Math.round(num);
+function parseIndianRupeeCap(text: string): { cap: number; strict: boolean; evidence: string } | null {
+  // Split into sentence-like clauses so benefit amounts ("grant of ₹50,000") are never confused with income caps
+  const clauses = text.split(/(?<=[.;\n])\s+|(?<=[a-z0-9)])(?=[A-Z][a-z])/).filter(Boolean);
+  for (const clause of clauses) {
+    if (!/\b(income|earning|earnings|salary|emoluments|turn\s*over|turnover)\b/i.test(clause)) continue;
+    // Skip pure benefit/grant statements unless they explicitly limit income
+    if (/\b(scholarship of|grant of|assistance of|benefit of|stipend of|subsidy of|pension of)\b/i.test(clause) && !/\bincome\b/i.test(clause)) {
+      continue;
+    }
+    const m =
+      /(?:annual|family|household|parental|parents?'?|combined|total|gross|monthly)?\s*(?:family\s+|household\s+|parental\s+|annual\s+)?income[^.;\n]{0,70}?(not\s+exceed(?:ing)?|up\s*to|upto|below|less\s*than(?:\s+or\s+equal\s+to)?|within|maximum\s+(?:of)?|does\s+not\s+exceed|should\s+not\s+exceed|at\s+most|<=|<)\s*(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)\s*(lakh|lakhs|lac|lacs|crore|crores|thousand)?/i.exec(
+        clause
+      );
+    if (!m) continue;
+    const rawOp = m[1].toLowerCase().replace(/\s+/g, " ");
+    const strict = (rawOp === "below" || rawOp === "less than" || rawOp === "<") && !rawOp.includes("equal");
+    const num = Number(m[2].replace(/,/g, ""));
+    if (!Number.isFinite(num) || num <= 0) continue;
+    const unit = (m[3] || "").toLowerCase();
+    let cap = num;
+    if (unit.startsWith("lakh") || unit.startsWith("lac")) cap = Math.round(num * 100000);
+    else if (unit.startsWith("crore")) cap = Math.round(num * 10000000);
+    else if (unit === "thousand") cap = Math.round(num * 1000);
+    else cap = Math.round(num);
+    if (/\bmonthly\b/i.test(m[0]) && cap < 200000) {
+      cap = cap * 12;
+    }
+    if (cap < 500) continue;
+    return { cap, strict, evidence: m[0].trim().slice(0, 180) };
+  }
+  return null;
+}
+
+const NON_APPLICANT_AGE_CONTEXT =
+  /\b(in\s+existence|of\s+existence|existing\s+for|existed\s+for|established\s+(?:for|at\s+least|minimum)|operating\s+(?:for|history|since)|functioning\s+(?:for|since)|registered\s+(?:for|as|at\s+least)|standing\s+of|residual\s+service|remaining\s+service|years?\s+(?:of\s+)?(?:work\s+|teaching\s+|research\s+|professional\s+|relevant\s+|industry\s+|prior\s+|field\s+)?experience|experience\s+(?:of|for)\s+(?:at\s+least|minimum|more\s+than|\d)|course\s+duration|duration\s+of|loan\s+tenure|repayment\s+period|lock[- ]in\s+period|renewal\s+period|resided\s+(?:in|within)|residen(?:t|ce|cy)\s+(?:of|in|for)[^.]{0,60}?(?:at\s+least|minimum|more\s+than|\d)|living\s+in[^.]{0,40}?(?:at\s+least|minimum|\d)|domicil(?:e|ed)[^.]{0,40}?(?:at\s+least|minimum|\d)|age\s+of\s+the\s+(?:applicant\s+)?(?:university|institution|institute|college|school|organization|organisation|company|startup|entity|msme|ngo|society|enterprise|unit|firm)|(?:university|institution|institute|college|school|organization|organisation|company|startup|entity|msme|ngo|society|enterprise|unit|firm)[^.]{0,45}?(?:at\s+least|minimum|below|under|more\s+than|completed)\s+\d{1,2}\s*years?|(?:completed|minimum\s+of|at\s+least)\s+\d{1,2}\s*years?\s+(?:of\s+)?(?:service|operation|existence|registration|schooling|study|degree|experience|continuous|stay|residence))\b/i;
+
+const DEPENDENT_AGE_CONTEXT =
+  /\b(girl\s+child|daughter|son|child|children|ward|spouse|wife|husband|dependent|infant|newborn|parent|mother|father)\b/i;
+
+function splitEligibilityClauses(text: string): string[] {
+  if (!text) return [];
+  return text
+    .replace(/(?<=[a-z0-9)\]])\.(?=[A-Z])/g, ".\n")
+    .replace(/(?<=[a-z0-9).])\s*(?=\([a-zivx0-9]{1,3}\)|\d{1,2}\.\s+[A-Z])/g, "\n")
+    .replace(/(?<=[.;])\s+/g, "\n")
+    .replace(/(?<=[a-z0-9)])(?=(?:The\s+age\s+of|The\s+applicant|Applicant|Candidate|Beneficiary|Students?|Citizens?|Individual|Age)\b)/g, "\n")
+    .split(/\n+/)
+    .map((c) => c.trim())
+    .filter((c) => c.length >= 4);
+}
+
+/**
+ * Context-aware applicant age extractor (fixes BUG-03).
+ * Distinguishes applicant age from institution existence, work experience,
+ * course duration, residency duration, residual service, and child/dependent age.
+ */
+export function extractApplicantAgeRules(eligText: string): {
+  rules: EligibilityRule[];
+  unresolvedAgeNotes: string[];
+} {
+  const rules: EligibilityRule[] = [];
+  const unresolvedAgeNotes: string[] = [];
+  if (!eligText || !eligText.trim()) return { rules, unresolvedAgeNotes };
+
+  let hasMin = false;
+  let hasMax = false;
+  const clauses = splitEligibilityClauses(eligText);
+
+  for (const clause of clauses) {
+    if (!/\byears?\b|\byrs?\b|\bage\b/i.test(clause)) continue;
+
+    // 1. Reject non-applicant duration/institution/experience/residency clauses immediately
+    if (
+      NON_APPLICANT_AGE_CONTEXT.test(clause) ||
+      /\bperiod\s+of\s+residence\b/i.test(clause) ||
+      /\bfor\s+(?:disabled\s+)?persons?\s+(?:below|under)\s+\d{1,2}\s*years?.*?\b(?:residence|residency|stay|time\s+span)\b/i.test(clause)
+    ) {
+      if (/\b(?:existence|operating|established|university|institution|institute|college)\b/i.test(clause)) {
+        unresolvedAgeNotes.push("Institution operating duration condition requires verification");
+      } else if (/\bexperience\b/i.test(clause)) {
+        unresolvedAgeNotes.push("Required work/relevant experience duration");
+      } else if (/\bresiden|living in|domicil|period\s+of\s+residence/i.test(clause)) {
+        unresolvedAgeNotes.push("Residency duration requirement");
+      } else if (/\bresidual\s+service|remaining\s+service\b/i.test(clause)) {
+        unresolvedAgeNotes.push("Remaining service duration requirement");
+      }
+      continue;
+    }
+
+    // 2. Skip child / dependent / spouse age clauses so they are never applied to the applicant/parent
+    if (DEPENDENT_AGE_CONTEXT.test(clause) && !/\b(?:applicant|candidate)\s+(?:must|should|is)\s+(?:be\s+)?(?:aged?|between|above|below|under|at\s+least|at\s+most|up\s+to|\d)/i.test(clause)) {
+      unresolvedAgeNotes.push("Child/dependent age condition (not applicant age)");
+      continue;
+    }
+
+    // Require explicit age cue near the number (avoids arbitrary "N years" matches)
+    const hasExplicitAgeCue = /\b(?:age|aged|years?\s+old|of\s+age|between\s+\d{1,2}\s+(?:and|to|-|–)\s+\d{1,2}\s*years?)\b/i.test(clause);
+    if (!hasExplicitAgeCue) continue;
+
+    // Skip "N years of <noun>" patterns even if "age" appears elsewhere in the same clause
+    const cleaned = clause.replace(/\b\d{1,2}\s*years?\s+(?:of\s+)?(?:experience|service|existence|duration|course|validity|residence|stay|residency|tenure|repayment|membership|registration|operation|standing|study|degree|gap|lock[- ]in|period)\b/gi, "");
+    if (!/\b\d{1,2}\b/.test(cleaned)) continue;
+
+    // Range: "between 18 and 35 years" / "aged 18 to 35 years" / "age: 18-35 years"
+    const betweenMatch =
+      /(?:age(?:\s+limit)?\s*(?:is|of|:|should\s+be|must\s+be)?\s*)?(?:between|aged?|from)\s+(\d{1,2})\s+(?:and|to|-|–)\s+(\d{1,2})\s*(?:years?|yrs?)/i.exec(
+        cleaned
+      ) ||
+      /\bage\s*[:\-]?\s*(\d{1,2})\s*(?:to|-|–)\s*(\d{1,2})\s*(?:years?|yrs?)/i.exec(cleaned);
+    if (betweenMatch && !hasMin && !hasMax) {
+      const minAge = Number(betweenMatch[1]);
+      const maxAge = Number(betweenMatch[2]);
+      if (minAge >= 1 && maxAge > minAge && maxAge <= 100) {
+        rules.push({
+          field: "age",
+          label: `Age at least ${minAge} years`,
+          op: "gte",
+          value: minAge,
+          required: true,
+          evidence: betweenMatch[0].trim().slice(0, 140),
+        });
+        rules.push({
+          field: "age",
+          label: `Age not more than ${maxAge} years`,
+          op: "lte",
+          value: maxAge,
+          required: true,
+          evidence: betweenMatch[0].trim().slice(0, 140),
+        });
+        hasMin = true;
+        hasMax = true;
+        continue;
+      }
+    }
+
+    // Minimum age patterns — distinguish strict (above/over/more than) vs inclusive (at least/minimum/not less than/N years or above)
+    if (!hasMin) {
+      const orAboveMatch =
+        /\b(\d{1,2})\s*(?:years?|yrs?)\s+(?:or\s+above|and\s+above|or\s+older|and\s+older|or\s+more)\b/i.exec(
+          cleaned
+        );
+      if (orAboveMatch) {
+        const val = Number(orAboveMatch[1]);
+        if (val >= 1 && val <= 90) {
+          rules.push({
+            field: "age",
+            label: `Age at least ${val} years`,
+            op: "gte",
+            value: val,
+            required: true,
+            evidence: orAboveMatch[0].trim().slice(0, 140),
+          });
+          hasMin = true;
+        }
+      }
+    }
+    if (!hasMin) {
+      const minMatch =
+        /\b(above|over|more\s+than|greater\s+than|minimum\s+age(?:\s+(?:is|of|:|should\s+be|must\s+be))?|at\s+least|not\s+less\s+than|aged?\s*(?:>=|at\s+least|minimum)?)\s*(\d{1,2})\s*(?:years?|yrs?)(?:\s+(?:old|of\s+age|or\s+above|and\s+above|or\s+older))?/i.exec(
+          cleaned
+        );
+      if (minMatch) {
+        const prefix = minMatch[1].toLowerCase().replace(/\s+/g, " ");
+        const tail = cleaned.slice(minMatch.index, minMatch.index + minMatch[0].length + 20).toLowerCase();
+        // Guard against "up to the age of 70 years" being parsed as a minimum
+        const before = cleaned.slice(Math.max(0, minMatch.index - 22), minMatch.index).toLowerCase();
+        if (!/\b(up\s*to|upto|below|under|not\s+more|not\s+exceed|maximum|less\s+than|within|max)\b/.test(before)) {
+          const val = Number(minMatch[2]);
+          const isStrict = (prefix === "above" || prefix === "over" || prefix === "more than" || prefix === "greater than") && !/\bor\s+above|and\s+above|or\s+more|or\s+older/.test(tail);
+          if (val >= 1 && val <= 90) {
+            rules.push({
+              field: "age",
+              label: isStrict ? `Age above ${val} years` : `Age at least ${val} years`,
+              op: isStrict ? "gt" : "gte",
+              value: val,
+              required: true,
+              evidence: minMatch[0].trim().slice(0, 140),
+            });
+            hasMin = true;
+          }
+        }
+      }
+    }
+
+    // Maximum age patterns — distinguish strict (below/under/less than) vs inclusive (up to/at most/not more than/within)
+    if (!hasMax) {
+      const maxMatch =
+        /\b(below|under|less\s+than|younger\s+than|maximum\s+age(?:\s+(?:is|of|:|should\s+be|must\s+be))?|not\s+(?:more|exceed|above|older)\s+than|up\s*to(?:\s+the\s+age\s+of)?|upto(?:\s+the\s+age\s+of)?|within(?:\s+the\s+age\s+of)?|at\s+most|not\s+exceed(?:ing)?)\s*(?:the\s+age\s+of\s*)?(?:is|of|:)?\s*(\d{1,2})\s*(?:years?|yrs?)(?:\s+(?:old|of\s+age|or\s+below|or\s+less))?/i.exec(
+          cleaned
+        );
+      if (maxMatch) {
+        const prefix = maxMatch[1].toLowerCase().replace(/\s+/g, " ");
+        const tail = cleaned.slice(maxMatch.index, maxMatch.index + maxMatch[0].length + 20).toLowerCase();
+        const val = Number(maxMatch[2]);
+        const isStrict = (prefix === "below" || prefix === "under" || prefix === "less than" || prefix === "younger than") && !/\bor\s+below|or\s+less|or\s+equal/.test(tail);
+        if (val >= 1 && val <= 100) {
+          rules.push({
+            field: "age",
+            label: isStrict ? `Age below ${val} years` : `Age up to ${val} years`,
+            op: isStrict ? "lt" : "lte",
+            value: val,
+            required: true,
+            evidence: maxMatch[0].trim().slice(0, 140),
+          });
+          hasMax = true;
+        }
+      }
+    }
+  }
+
+  return { rules, unresolvedAgeNotes: Array.from(new Set(unresolvedAgeNotes)) };
+}
+
+interface ApplicantScopeClassification {
+  applicantType: ApplicantType;
+  beneficiaryType: string;
+  institutionOnly: boolean;
+  govtEmployeeOnly: boolean;
+  nonIndianOnly: boolean;
+}
+
+function classifyApplicantAndScope(opts: {
+  name: string;
+  eligibility: string;
+  details: string;
+  ministry: string;
+  groups: string[];
+}): ApplicantScopeClassification {
+  const eligText = opts.eligibility || "";
+  const eligLower = eligText.toLowerCase();
+  const titleLower = opts.name.toLowerCase();
+  const combined = `${titleLower} ${eligLower} ${(opts.details || "").slice(0, 400).toLowerCase()}`;
+
+  // 1. Explicit non-Indian / foreign national schemes
+  const nonIndianOnly =
+    /\bindian\s+nationals?\s+(?:are|is)\s+not\s+eligible\b/i.test(eligText) ||
+    /\b(?:applicant|candidate|fellow)\s+must\s+be\s+(?:a\s+)?(?:holding\s+the\s+nationality\s+of|citizen\s+of|national\s+of)\s+(?:any\s+of\s+the\s+)?(?:asean|foreign|other|overseas|african|saarc|bimstec)/i.test(eligText) ||
+    /\bonly\s+(?:for\s+)?foreign\s+nationals?\b/i.test(eligText) ||
+    /\bforeign\s+nationals?\s+(?:only|may\s+apply|are\s+eligible)\b/i.test(eligText);
+
+  // 2. Explicit institution / organization / NGO-only applicant schemes
+  const hasExplicitIndividualApplicant =
+    /\b(?:individual\s+applicant|applicant\s+must\s+be\s+a\s+(?:student|citizen|farmer|woman|girl|person|resident|indian)|students?\s+(?:can|may|should|must)\s+apply|aspiring\s+entrepreneurs?|self[- ]employed\s+individual)\b/i.test(
+      eligText
+    );
+  const strongInstitutionPattern =
+    /\b(?:aicte[- ]approved\s+(?:engineering\s+)?(?:colleges?|institutes?|institutions?)|university\s+departments?\s+(?:in\s+existence|may\s+apply|are\s+eligible)|aspiring\s+institutions?\s+(?:shall|must|may|should)|the\s+institution\s+must\s+(?:provide|have|be|submit)|only\s+(?:for\s+)?(?:educational\s+institutions?|universities|colleges?|registered\s+ngos?|non[- ]governmental\s+organizations?|research\s+organizations?|startups?|msmes?)|(?:institutes?|institutions?|colleges?|universities|ngos?|registered\s+organizations?|voluntary\s+organizations?|trusts?|societies)\s+(?:may|can|are\s+eligible\s+to|should)\s+apply|applicant\s+(?:university|institution|institute|college|organization|organisation|ngo|company|startup|msme|entity|firm)\s+(?:must|should|shall)|award\s+shall\s+be\s+given\s+to\s+(?:municipal\s+bodies|cantonment\s+boards|urban\s+local\s+bodies|local\s+bodies|institutions?|organizations?|ngos?)|municipal\s+bodies\s+or\s+cantonment\s+boards)\b/i;
+  const institutionTitlePattern = /\b(idea\s*lab|aicte[- ]spices|e[- ]yuva\s+center|center\s+of\s+excellence|incubation\s+cent(?:er|re)|hostel\s+construction\s+grant|institutional\s+grant)\b/i;
+  const institutionOnly =
+    !hasExplicitIndividualApplicant &&
+    (strongInstitutionPattern.test(eligText) || (institutionTitlePattern.test(titleLower) && /\b(institution|institute|college|university|organization|organisation|ngo)\b/i.test(eligText)));
+
+  // 3. Explicit serving government employee schemes
+  const govtEmployeeOnly =
+    /\b(?:all\s+serving\s+(?:state|central)?\s*gov(?:ernment|t\.?)\s+employees?|serving\s+(?:state|central)\s+gov(?:ernment|t\.?)\s+employees?|only\s+(?:for\s+)?(?:state|central)?\s*gov(?:ernment|t\.?)\s+employees?|employees?\s+of\s+(?:the\s+)?(?:state|central)\s+gov(?:ernment|t\.?)|must\s+be\s+a\s+(?:regular|permanent|serving)?\s*(?:state|central)?\s*gov(?:ernment|t\.?)\s+(?:employee|servant)|government\s+servants?\s+only)\b/i.test(
+      eligText
+    ) && !/\b(?:children|wards?|sons?|daughters?)\s+of\s+(?:state|central)?\s*gov(?:ernment|t\.?)\s+employees?\b/i.test(eligLower);
+
+  let applicantType: ApplicantType = "unknown";
+  let beneficiaryType = "General citizen";
+
+  if (institutionOnly) {
+    if (/\bngo|non[- ]governmental|voluntary\s+organization|trust|society\b/i.test(eligLower)) applicantType = "ngo";
+    else if (/\bstartup\b/i.test(eligLower)) applicantType = "startup";
+    else if (/\bmsme|micro.*enterprise|small.*enterprise|unit\b/i.test(eligLower)) applicantType = "msme";
+    else if (/\bresearch\s+org|r&d\s+inst/i.test(eligLower)) applicantType = "organization";
+    else applicantType = "institution";
+    beneficiaryType = /\bstudent|faculty|researcher\b/i.test(combined) ? "Students / Faculty (via Institution)" : "Institution / Organization";
+  } else if (govtEmployeeOnly) {
+    applicantType = "government_employee";
+    beneficiaryType = "Serving Government Employee";
+  } else if (nonIndianOnly) {
+    applicantType = "research_scholar";
+    beneficiaryType = "Eligible Foreign / Non-Indian National";
+  } else if (/\b(self[- ]help\s+group|\bshg\b)\b/i.test(eligLower) && !/\bindividual\b/i.test(eligLower)) {
+    applicantType = "self_help_group";
+    beneficiaryType = "Self-Help Group (SHG)";
+  } else if (opts.groups.includes("student") && /\b(student|studying|enrolled|scholarship|fellowship|phd|postgraduate|undergraduate)\b/i.test(eligLower)) {
+    applicantType = /\b(phd|doctoral|post[- ]?doctoral|research\s+scholar|research\s+fellow)\b/i.test(eligLower)
+      ? "research_scholar"
+      : "student";
+    beneficiaryType = applicantType === "research_scholar" ? "Research Scholar" : "Student";
+  } else if (opts.groups.includes("farmer") && /\b(farmer|cultivator|landholder|agriculturist|fisherm[ae]n)\b/i.test(eligLower)) {
+    applicantType = "farmer";
+    beneficiaryType = "Farmer / Cultivator";
+  } else if (opts.groups.includes("senior_citizen") && /\b(senior\s+citizen|aged?\s*60|elderly|old\s+age|superannuated)\b/i.test(eligLower)) {
+    applicantType = "senior_citizen";
+    beneficiaryType = "Senior Citizen";
+  } else if (opts.groups.includes("disability") && /\b(person\s+with\s+disabilit|divyang|benchmark\s+disabilit|differently[- ]abled|pwd)\b/i.test(eligLower)) {
+    applicantType = "person_with_disability";
+    beneficiaryType = "Person with Disability";
+  } else if (/\b(unemployed\s+youth|registered\s+unemployed|job\s+seeker|educated\s+unemployed)\b/i.test(eligLower)) {
+    applicantType = "unemployed";
+    beneficiaryType = "Unemployed Applicant";
+  } else if (/\b(entrepreneur|msme|micro[- ]enterprise|startup|business\s+owner|artisan|weaver)\b/i.test(eligLower)) {
+    applicantType = "entrepreneur";
+    beneficiaryType = "Entrepreneur / Artisan / Enterprise";
+  } else if (/\b(applicant|citizen|resident|individual|person|woman|women|girl|widow|household|family)\b/i.test(eligLower)) {
+    applicantType = "individual";
+    beneficiaryType = "Individual Citizen / Household";
+  }
+
+  return {
+    applicantType,
+    beneficiaryType,
+    institutionOnly,
+    govtEmployeeOnly,
+    nonIndianOnly,
+  };
+}
+
+function detectUnresolvedConditions(eligText: string, exclusionsText: string, ageNotes: string[]): string[] {
+  const unresolved: string[] = [...ageNotes];
+  const hay = `${eligText || ""} ${exclusionsText || ""}`;
+
+  if (/\b\d{1,3}(?:st|nd|rd|th)\s+percentile\b/i.test(hay)) {
+    unresolved.push("Qualifying examination percentile threshold");
+  } else if (/\b\d{1,3}(?:\.\d+)?\s*%\s*(?:marks|aggregate|score|cgpa)?\b/i.test(eligText) && /\b(marks|score|aggregate|percentage|exam|board|class\s*1[02]|degree|graduation)\b/i.test(eligText)) {
+    unresolved.push("Minimum qualifying marks / percentage");
+  }
+  if (/\b(regular\s+(?:degree\s+)?courses?|full[- ]time\s+course|not\s+correspondence|distance\s+mode|open\s+university)\b/i.test(hay)) {
+    unresolved.push("Regular / full-time course mode requirement");
+  }
+  if (/\b(not\s+(?:be\s+)?(?:availing|receiving|getting)|other\s+scholarship|any\s+other\s+scholarship|duplicate\s+scholarship|simultaneously)\b/i.test(hay)) {
+    unresolved.push("Existing scholarship / duplicate benefit exclusion");
+  }
+  if (/\b(recognized\s+by|approved\s+by|aicte[- ]approved|ugc[- ]recognized|nba\s+accreditation|naac)\b/i.test(hay)) {
+    unresolved.push("Institution recognition / accreditation status");
+  }
+  if (/\b(master'?s\s+degree|bachelor'?s\s+degree|diploma|degree\s+in|natural\s+sciences|engineering|medicine|affiliated\s+with)\b/i.test(eligText)) {
+    unresolved.push("Specific academic qualification / discipline");
+  }
+  if (/\b(endorsement\s+letter|endorsed\s+by|head\s+of\s+(?:the\s+)?institution|nominated\s+by)\b/i.test(hay)) {
+    unresolved.push("Institutional endorsement requirement");
+  }
+  if (/\b(cultivable\s+land|landholding|acres?|hectares?|khasra|khata)\b/i.test(eligText)) {
+    unresolved.push("Land ownership / holding criteria");
+  }
+  if (/\b(all\s+india\s+service|local\s+bodies|income\s+tax\s+payer|taxpayer|govt\.?\s+employees?)\b/i.test(exclusionsText)) {
+    unresolved.push("Category/service exclusions listed in scheme record");
+  }
+  if (/\b(?:or|either)\b.{0,80}\b(?:eligible|qualify|must|degree|class\s*1[02]|certificate)\b/i.test(eligText)) {
+    unresolved.push("Alternative qualification path (manual confirmation recommended)");
+  }
+  if (/\b(backward\s+class(?:es)?|\bobcs?\b|\bebcs?\b|\bdnts?\b|\bscs?\b|\bsts?\b|\bscheduled\s+castes?|\bscheduled\s+tribes?|\bminority\b|\btransgender\b|\bsingle\s+girl\s+child|\bpregnant\b|\blactating\b|\bmaternal\b|\bfisherm[ae]n\b|\bcoir\s+worker|\bkhadi\b|\bcoconut\b|\bpravasi\b|\boverseas\s+(?:indian|employment|studies)|\bemigration\s+clearance|\bemeritus\b|\bsuperannuated\b|\bsenior\s+citizen|\bsixty\s+years?\b|\bperson\s+with\s+disabilit|\bdivyang|\bbpl\b|\bbelow\s+poverty\s+line|\bweaver\b|\bartisan\b|\bwidow\b|\bmust\s+be\s+an\s+entrepreneur|\bown\s+premises\b|\blease\s+agreement\b|\bpursuing\s+first\s+postgraduate\b|\bfirst\s+year\s+of\s+postgraduate\b|\b10th\s+pass\s+with\s+science\b|\bstudies\s+abroad\b|\blevels?\s+abroad\b|\beducation\s+loan\b)/i.test(hay)) {
+    unresolved.push("Specific beneficiary/category restriction requires confirmation");
+  }
+
+  return Array.from(new Set(unresolved));
+}
+
+function buildRuleCoverage(opts: {
+  rules: EligibilityRule[];
+  eligibilityText: string;
+  exclusionsText: string;
+  scope: ApplicantScopeClassification;
+  unresolvedConditions: string[];
+}): RuleCoverage {
+  const mandatoryCount = opts.rules.filter((r) => r.required).length;
+  const optionalCount = opts.rules.filter((r) => !r.required).length;
+  const reqRules = opts.rules.filter((r) => r.required);
+  const stateOnly = reqRules.length === 1 && reqRules[0].field === "state";
+  const hasExclusions = Boolean((opts.exclusionsText || "").trim().length > 5);
+  const evidenceAvailable = Boolean((opts.eligibilityText || "").trim().length > 10);
+
+  let coverageStatus: RuleCoverage["coverage_status"];
+  if (!evidenceAvailable || opts.rules.length === 0 || mandatoryCount === 0) {
+    coverageStatus = "insufficient_information";
+  } else if (stateOnly || opts.unresolvedConditions.length > 0 || hasExclusions) {
+    coverageStatus = "partially_structured";
+  } else if (opts.scope.applicantType === "unknown") {
+    coverageStatus = "manual_review_required";
+  } else {
+    coverageStatus = "sufficiently_structured";
+  }
+
+  return {
+    applicant_type: opts.scope.applicantType,
+    applicant_type_known: opts.scope.applicantType !== "unknown",
+    mandatory_rules_extracted: mandatoryCount,
+    optional_rules_extracted: optionalCount,
+    unresolved_conditions: opts.unresolvedConditions,
+    has_exclusions: hasExclusions,
+    exclusion_review_status: hasExclusions ? "requires_review" : "none_listed",
+    evidence_available: evidenceAvailable,
+    coverage_status: coverageStatus,
+    review_required: coverageStatus !== "sufficiently_structured",
+    state_only: stateOnly,
+    ...(opts.scope.nonIndianOnly ? { non_indian_only: true } : {}),
+    ...(opts.scope.institutionOnly ? { institution_only: true } : {}),
+    ...(opts.scope.govtEmployeeOnly ? { govt_employee_only: true } : {}),
+  };
 }
 
 function inferEligibilityRules(opts: {
   state: string;
   isStateScheme: boolean;
   eligibility: string;
+  exclusions?: string;
   groups: string[];
-}): EligibilityRule[] {
+  scope: ApplicantScopeClassification;
+}): { rules: EligibilityRule[]; ageNotes: string[] } {
   const rules: EligibilityRule[] = [];
   const eligText = opts.eligibility || "";
   const eligLower = eligText.toLowerCase();
+
+  // 0. Strong applicant/scope gate rules (fixes BUG-02)
+  if (opts.scope.institutionOnly) {
+    rules.push({
+      field: "applicant_type",
+      label: "Eligible educational/research institution or organization",
+      op: "eq",
+      value: "institution",
+      required: true,
+      note: "This scheme is intended for institutions/organizations, not individual citizens.",
+    });
+  }
+  if (opts.scope.nonIndianOnly) {
+    rules.push({
+      field: "nationality",
+      label: "Eligible non-Indian / foreign national",
+      op: "eq",
+      value: "foreign",
+      required: true,
+      note: "Indian nationals are explicitly excluded or scheme is restricted to foreign nationals.",
+    });
+  }
+  if (opts.scope.govtEmployeeOnly) {
+    rules.push({
+      field: "occupation",
+      label: "Serving government employee",
+      op: "eq",
+      value: "government_employee",
+      required: true,
+      note: "Restricted to serving government employees under the applicable service rules.",
+    });
+  }
 
   // 1. State / UT residence
   if (opts.isStateScheme && opts.state && opts.state !== "All India") {
@@ -634,6 +1386,22 @@ function inferEligibilityRules(opts: {
       op: "eq",
       value: opts.state,
       required: true,
+    });
+  }
+
+  // 1b. Explicit district-only restriction (never excludes state-wide/central schemes)
+  const restrictedDistricts = extractDistrictRestriction(eligText);
+  if (restrictedDistricts.length > 0) {
+    rules.push({
+      field: "district",
+      label:
+        restrictedDistricts.length === 1
+          ? `Resident of ${restrictedDistricts[0]} district`
+          : `Resident of eligible districts: ${restrictedDistricts.join(", ")}`,
+      op: restrictedDistricts.length === 1 ? "eq" : "in",
+      value: restrictedDistricts.length === 1 ? restrictedDistricts[0] : restrictedDistricts,
+      required: true,
+      note: "Explicit district eligibility condition extracted from scheme text.",
     });
   }
 
@@ -662,31 +1430,11 @@ function inferEligibilityRules(opts: {
     });
   }
 
-  // 3. Age bounds
-  const betweenMatch = /between\s+(\d{1,2})\s+(?:and|to|-)\s+(\d{1,2})\s*years/i.exec(eligText);
-  if (betweenMatch) {
-    const minAge = Number(betweenMatch[1]);
-    const maxAge = Number(betweenMatch[2]);
-    if (minAge > 0 && maxAge > minAge && maxAge <= 100) {
-      rules.push({ field: "age", label: `Age at least ${minAge} years`, op: "gte", value: minAge, required: true });
-      rules.push({ field: "age", label: `Age not more than ${maxAge} years`, op: "lte", value: maxAge, required: true });
-    }
-  } else {
-    const minAgeMatch = /(?:minimum age|aged?|above|at least|not less than)\s*(?:is|of|:)?\s*(\d{1,2})\s*years/i.exec(eligText);
-    if (minAgeMatch) {
-      const minAge = Number(minAgeMatch[1]);
-      if (minAge >= 1 && minAge <= 80) {
-        rules.push({ field: "age", label: `Age at least ${minAge} years`, op: "gte", value: minAge, required: true });
-      }
-    }
-    const maxAgeMatch = /(?:maximum age|not (?:more|exceed|above|older) than|up to|below|under)\s*(?:is|of|:)?\s*(\d{1,2})\s*years/i.exec(eligText);
-    if (maxAgeMatch) {
-      const maxAge = Number(maxAgeMatch[1]);
-      if (maxAge >= 5 && maxAge <= 90) {
-        rules.push({ field: "age", label: `Age not more than ${maxAge} years`, op: "lte", value: maxAge, required: true });
-      }
-    }
-  }
+  // 3. Context-aware applicant age bounds (fixes BUG-03)
+  const ageExtracted = opts.scope.institutionOnly
+    ? { rules: [], unresolvedAgeNotes: ["Institution existence/operating duration requires verification"] }
+    : extractApplicantAgeRules(eligText);
+  rules.push(...ageExtracted.rules);
 
   // 4. Residence type (only when unambiguously Rural-only or Urban-only)
   if (/\b(rural area|rural areas|rural household|rural resident|gram panchayat|rural youth|rural poor|living in rural)\b/.test(eligLower) && !/\burban\b/.test(eligLower)) {
@@ -695,15 +1443,18 @@ function inferEligibilityRules(opts: {
     rules.push({ field: "residence", label: "Urban resident", op: "eq", value: "urban", required: true });
   }
 
-  // 5. Annual family income cap
-  const incomeCap = parseIndianRupeeCap(eligText);
-  if (incomeCap !== null && incomeCap >= 10000 && incomeCap <= 5000000) {
+  // 5. Annual family income cap (strict vs inclusive preserved)
+  const incomeParsed = parseIndianRupeeCap(eligText);
+  if (incomeParsed !== null && incomeParsed.cap >= 10000 && incomeParsed.cap <= 5000000) {
     rules.push({
       field: "annual_income",
-      label: `Annual family income up to ₹${incomeCap.toLocaleString("en-IN")}`,
-      op: "lte",
-      value: incomeCap,
+      label: incomeParsed.strict
+        ? `Annual family income below ₹${incomeParsed.cap.toLocaleString("en-IN")}`
+        : `Annual family income up to ₹${incomeParsed.cap.toLocaleString("en-IN")}`,
+      op: incomeParsed.strict ? "lt" : "lte",
+      value: incomeParsed.cap,
       required: true,
+      evidence: incomeParsed.evidence,
     });
   }
 
@@ -814,34 +1565,56 @@ function inferEligibilityRules(opts: {
     });
   }
 
-  // 11. Occupation / Current Status
-  if (opts.groups.includes("student") && /\b(student|studying|enrolled)\b/.test(eligLower)) {
-    rules.push({
-      field: "occupation",
-      label: "Enrolled student",
-      op: "eq",
-      value: "student",
-      required: false,
-    });
-  } else if (opts.groups.includes("farmer") && /\b(farmer|cultivator|agricultural)\b/.test(eligLower)) {
-    rules.push({
-      field: "occupation",
-      label: "Farmer / Cultivator",
-      op: "eq",
-      value: "farmer",
-      required: false,
-    });
-  } else if (/\b(unemployed youth|unemployed candidate|registered unemployed|job seeker)\b/.test(eligLower)) {
-    rules.push({
-      field: "current_status",
-      label: "Unemployed / Job seeker",
-      op: "eq",
-      value: "unemployed",
-      required: false,
-    });
+  // 11. Occupation / Current Status (skip when already gated by govt_employee or institution)
+  if (!opts.scope.govtEmployeeOnly && !opts.scope.institutionOnly) {
+    if (opts.groups.includes("student") && /\b(student|studying|enrolled)\b/.test(eligLower)) {
+      rules.push({
+        field: "occupation",
+        label: "Enrolled student",
+        op: "eq",
+        value: "student",
+        required: false,
+      });
+    } else if (opts.groups.includes("farmer") && /\b(farmer|cultivator|agricultural)\b/.test(eligLower)) {
+      rules.push({
+        field: "occupation",
+        label: "Farmer / Cultivator",
+        op: "eq",
+        value: "farmer",
+        required: false,
+      });
+    } else if (/\b(unemployed youth|unemployed candidate|registered unemployed|job seeker)\b/.test(eligLower)) {
+      rules.push({
+        field: "current_status",
+        label: "Unemployed / Job seeker",
+        op: "eq",
+        value: "unemployed",
+        required: false,
+      });
+    }
   }
 
-  return rules;
+  return { rules, ageNotes: ageExtracted.unresolvedAgeNotes };
+}
+
+const PRIMARY_TO_EXPLORE_CATEGORY: Record<string, string> = {
+  agriculture: "agriculture_rural_environment",
+  business: "business_entrepreneurship",
+  education: "education_learning",
+  energy: "utility_sanitation",
+  health: "health_wellness",
+  housing: "housing_shelter",
+  pension: "banking_finance_insurance",
+  social_welfare: "social_welfare_empowerment",
+};
+
+function stripNonObjectiveClauses(text: string): string {
+  // Remove common exception/exclusion references like "not eligible if availing Kanyashree"
+  // so mentioned external schemes or disqualifiers do not skew category assignment.
+  return String(text || "")
+    .replace(/\b(?:not eligible|ineligible|excluded|except|other than|apart from|already availing|not receiving)[^.;\n]{0,120}/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function inferExploreCategories(raw: {
@@ -853,106 +1626,165 @@ function inferExploreCategories(raw: {
   primaryCategory: string;
 }): string[] {
   const cats = new Set<string>();
-  const primary = `${raw.name} ${raw.ministry}`.toLowerCase();
-  const hay = `${primary} ${raw.details.slice(0, 900).toLowerCase()} ${raw.benefits.slice(0, 500).toLowerCase()} ${raw.eligibility.slice(0, 400).toLowerCase()}`;
+  const primaryCat = PRIMARY_TO_EXPLORE_CATEGORY[raw.primaryCategory];
+  if (primaryCat) cats.add(primaryCat);
 
-  if (
-    raw.primaryCategory === "agriculture" ||
-    /\b(agricultur|farmer|farmers|kisan|crop|harvest|seed|fertiliz|irrigation|horticultur|dairy|fisheri|fisherman|fishermen|livestock|animal husbandry|poultry|soil|beekeeping|apicultur|sericultur|rural development|gram panchayat|forest|wildlife|environment|climate|afforestation|watershed|vermicompost|cattle|goat|sheep|fodder|organic farm)\b/.test(hay)
-  ) {
-    cats.add("agriculture_rural_environment");
-  }
-
-  if (
-    raw.primaryCategory === "pension" ||
-    /\b(bank|banking|financial service|insurance|pmjjby|pmsby|provident fund|epf|ppf|sukanya|pension|microfinance|credit|loan|interest subvention|subsidy|savings|deposit|mutual fund|tax exemption|financial assistance|cash benefit|dbt|gratuity|annuity|reimbursement|scholarship amount|capital subsidy)\b/.test(primary) ||
-    /\b(insurance|bank account|credit linked|interest subsidy|loan|savings scheme|pension scheme|fixed deposit)\b/.test(hay)
-  ) {
-    cats.add("banking_finance_insurance");
-  }
-
-  if (
-    raw.primaryCategory === "business" ||
-    /\b(business|entrepreneur|enterprise|msme|startup|industry|industrial|commerce|export|import|handloom|weaver|handicraft|artisan|textile|cluster|mudra|self[- ]employ|vendor|shop|manufacturing|factory|trade|co-?operative|micro enterprise|small enterprise|food processing|khadi|coir)\b/.test(hay)
-  ) {
-    cats.add("business_entrepreneurship");
-  }
-
-  if (
+  const title = raw.name.toLowerCase();
+  const ministry = raw.ministry.toLowerCase();
+  const titleAndMinistry = `${title} ${ministry}`;
+  const cleanDetails = stripNonObjectiveClauses(raw.details.slice(0, 650)).toLowerCase();
+  const cleanBenefits = stripNonObjectiveClauses(raw.benefits.slice(0, 400)).toLowerCase();
+  const strongHay = `${titleAndMinistry} ${cleanDetails.slice(0, 320)}`;
+  const isEducationCore =
     raw.primaryCategory === "education" ||
-    /\b(education|scholarship|fellowship|student|students|school|college|university|academic|study|tuition|hostel|coaching|matric|post-?matric|pre-?matric|phd|undergraduate|postgraduate|aicte|ugc|literacy|book|uniform|bicycle|vidya|shiksha|degree|diploma|training institute)\b/.test(hay)
-  ) {
-    cats.add("education_learning");
-  }
+    /\b(scholarship|fellowship|merit[- ]cum[- ]means|stipend|post[- ]?matric|pre[- ]?matric|aicte|ugc|phd|undergraduate|postgraduate|tuition|vidya|shiksha)\b/.test(title);
+  const isFarmerCore =
+    raw.primaryCategory === "agriculture" ||
+    /\b(kisan|farmer|farmers|agriculture|agricultural|crop insurance|horticulture|fisheries|livestock|animal husbandry)\b/.test(title);
 
-  if (
-    raw.primaryCategory === "health" ||
-    /\b(health|wellness|hospital|medical|medicine|ayush|ayushman|clinic|disease|treatment|surgery|immuniz|vaccin|nutrition|mental health|patient|doctor|ambulance|disability|divyang|cancer|kidney|tb|tuberculosis|hiv|maternity|antenatal|postnatal|sanitary|blood|eye care|dental|rehabilitation|prosthetic)\b/.test(hay)
-  ) {
-    cats.add("health_wellness");
-  }
+  // Evidence-weighted rules: score >= 2 required for secondary categories,
+  // where title match = 3, ministry match = 2, objective/details/benefit phrase = 1–2.
+  const scoreCategory = (
+    id: string,
+    titleRe: RegExp,
+    ministryRe: RegExp | null,
+    bodyRe: RegExp,
+    minScore = 2
+  ) => {
+    if (cats.has(id)) return;
+    let score = 0;
+    if (titleRe.test(title)) score += 3;
+    if (ministryRe && ministryRe.test(ministry)) score += 2;
+    if (bodyRe.test(cleanDetails)) score += 1;
+    if (bodyRe.test(cleanBenefits)) score += 1;
+    // Prevent loose passing mentions inside scholarship/farmer descriptions from inflating categories
+    if (score >= minScore) {
+      cats.add(id);
+    }
+  };
 
-  if (
-    raw.primaryCategory === "housing" ||
-    /\b(housing|awas|awaas|house|houses|shelter|home loan|pucca house|slum|residential|hostel construction|dwelling|flat|accommodation|homeless|rental housing|building assistance|repair of house)\b/.test(hay)
-  ) {
-    cats.add("housing_shelter");
-  }
+  scoreCategory(
+    "agriculture_rural_environment",
+    /\b(agricultur|farmer|farmers|kisan|crop|harvest|seed|fertiliz|irrigation|horticultur|dairy|fisheri|livestock|animal husbandry|poultry|beekeeping|apicultur|sericultur|forest|wildlife|environment|watershed|organic farm|vermicompost|fodder|cattle)\b/,
+    /\b(agriculture|farmers welfare|rural development|fisheries|animal husbandry|environment|forest)\b/,
+    /\b(agricultural|crop insurance|farm equipment|dairy farming|livestock|fisherman|fishermen|soil health|irrigation|watershed|afforestation|organic farming)\b/,
+    2
+  );
 
-  if (
-    /\b(public safety|law|justice|legal|advocate|lawyer|court|victim compensation|prison|jail|police|defence|defense|soldier|army|navy|air force|ex-?servicemen|martyr|fire|disaster|accident|crime|protection|rights|human rights|harassment|domestic violence|cyber|helpline|grievance|consumer protection|home affairs)\b/.test(hay)
-  ) {
-    cats.add("public_safety_law_justice");
-  }
+  scoreCategory(
+    "banking_finance_insurance",
+    /\b(bank|banking|insurance|pmjjby|pmsby|provident fund|epf|ppf|sukanya|pension|microfinance|credit|loan|interest subvention|fixed deposit|savings scheme|annuity|gratuity|mudra|capital subsidy|financial literacy)\b/,
+    /\b(financial services|finance|banking|insurance)\b/,
+    /\b(insurance cover|life insurance|crop insurance|health insurance|interest subvention|bank loan|credit guarantee|fixed deposit|pension scheme|savings account|annuity)\b/,
+    2
+  );
 
-  if (
-    /\b(science|technology|research|r&d|innovation|scientist|scientific|information technology|\bit\b|electronics|software|hardware|digital|computer|laptop|tablet|internet|broadband|telecom|communication|satellite|space|biotech|patent|startup india|engineering|laboratory|ai\b|robotics|earth science)\b/.test(hay)
-  ) {
-    cats.add("science_it_communications");
-  }
+  scoreCategory(
+    "business_entrepreneurship",
+    /\b(business|entrepreneur|enterprise|msme|startup|start[- ]up|industrial|commerce|export|handloom|weaver|handicraft|artisan|textile|mudra|self[- ]employ|vendor|hawker|manufacturing|co-?operative|micro enterprise|food processing|khadi|coir|cluster)\b/,
+    /\b(msme|micro, small|commerce|industry|industries|textiles|food processing|entrepreneurship)\b/,
+    /\b(msme|micro enterprise|small enterprise|startup|business loan|working capital|industrial unit|export promotion|manufacturing unit|self[- ]employment)\b/,
+    isEducationCore ? 3 : 2
+  );
 
-  if (
-    /\b(skill|employment|job|jobs|unemploy|apprentice|internship|placement|recruitment|livelihood|vocational|iti|polytechnic|entrepreneurship development|training programme|training scheme|self[- ]employ|wage|labour|labor|worker|workmen|construction worker|gig worker|kaushal|rozgar|rojgar|manpower)\b/.test(hay)
-  ) {
-    cats.add("skills_employment");
-  }
+  scoreCategory(
+    "education_learning",
+    /\b(education|scholarship|fellowship|student|students|school|college|university|academic|study|tuition|hostel|coaching|matric|post[- ]?matric|pre[- ]?matric|phd|undergraduate|postgraduate|aicte|ugc|literacy|vidya|shiksha|research training)\b/,
+    /\b(education|higher education|school education|literacy)\b/,
+    /\b(scholarship|fellowship|tuition fee|merit[- ]cum[- ]means|academic year|enrolled in|higher education|school student|college student)\b/,
+    2
+  );
 
-  if (
-    raw.primaryCategory === "social_welfare" ||
-    /\b(social welfare|social justice|empowerment|scheduled caste|scheduled tribe|\bsc\b|\bst\b|\bobc\b|minority|minorities|tribal|adivasi|bpl|ews|backward class|differently[- ]abled|disability|divyang|pwd|senior citizen|old age|elderly|widow|orphan|destitute|transgender|marginalized|vulnerable|ration card|antyodaya|food security|welfare board|rehabilitation)\b/.test(hay)
-  ) {
-    cats.add("social_welfare_empowerment");
-  }
+  scoreCategory(
+    "health_wellness",
+    /\b(health|wellness|hospital|medical|medicine|ayush|ayushman|clinic|disease|treatment|surgery|immuniz|vaccin|nutrition|mental health|patient|doctor|ambulance|cancer|kidney|tb|tuberculosis|hiv|maternity|antenatal|postnatal|sanitary|blood|eye care|dental|prosthetic)\b/,
+    /\b(health|family welfare|ayush)\b/,
+    /\b(hospitalization|hospitalisation|cashless treatment|medical treatment|surgical|health insurance|immunization|maternal health|clinical care|mental health)\b/,
+    isEducationCore || isFarmerCore ? 3 : 2
+  );
 
-  if (
-    /\b(sport|sports|athlete|player|olympic|khelo|coach|stadium|tournament|championship|medal|culture|cultural|artist|artists|art|music|dance|theatre|theater|drama|heritage|museum|library|folk|cinema|film|literature|author|writer|award|samman|festival|craft|tradition|youth affairs|yoga)\b/.test(hay)
-  ) {
-    cats.add("sports_culture");
-  }
+  scoreCategory(
+    "housing_shelter",
+    /\b(housing|awas|awaas|house|shelter|home loan|pucca house|slum|dwelling|homeless|rental housing|building assistance|repair of house)\b/,
+    /\b(housing|urban affairs)\b/,
+    /\b(pucca house|housing assistance|construction of house|affordable housing|shelter home|home loan|house repair)\b/,
+    2
+  );
 
-  if (
-    /\b(transport|infrastructure|road|highway|railway|train|metro|bus|vehicle|electric vehicle|\bev\b|auto[- ]rickshaw|taxi|driving|license|bridge|port|shipping|waterway|airport|aviation|freight|logistics|cold storage|warehouse|market yard|mandi|godown|industrial park|connectivity|smart city|urban development|public works)\b/.test(hay)
-  ) {
-    cats.add("transport_infrastructure");
-  }
+  scoreCategory(
+    "public_safety_law_justice",
+    /\b(public safety|law|justice|legal|advocate|lawyer|court|victim compensation|prison|police|defence|defense|soldier|army|navy|air force|ex-?servicemen|martyr|fire|disaster|crime|human rights|domestic violence|cyber|consumer protection)\b/,
+    /\b(home affairs|law and justice|defence|defense|ex-servicemen)\b/,
+    /\b(legal aid|victim compensation|ex-servicemen|police welfare|disaster relief|consumer protection|court fee)\b/,
+    2
+  );
 
-  if (
-    /\b(travel|tourism|tourist|pilgrim|pilgrimage|yatra|homestay|hotel|hospitality|guide|heritage site|eco[- ]tourism|spiritual|airfare|bus pass|concession pass|free travel|travel grant|excursion|international travel|overseas|visa|passport|foreign)\b/.test(hay)
-  ) {
-    cats.add("travel_tourism");
-  }
+  scoreCategory(
+    "science_it_communications",
+    /\b(science|technology|r&d|innovation|scientist|scientific|information technology|electronics|software|hardware|digital|computer|broadband|telecom|communication|satellite|space|biotech|patent|robotics|earth science|idea lab)\b/,
+    /\b(science and technology|electronics|information technology|telecommunications|biotechnology|space|atomic energy)\b/,
+    /\b(scientific research|r&d grant|patent filing|biotechnology|broadband|telecom infrastructure|robotics|laboratory equipment)\b/,
+    isEducationCore ? 3 : 2
+  );
 
-  if (
-    raw.primaryCategory === "energy" ||
-    /\b(sanitation|toilet|swachh|waste|garbage|sewage|drainage|drinking water|water supply|jal|tap water|pipe|borewell|electricity|power|energy|solar|renewable|biogas|lpg|cooking gas|ujjwala|cylinder|fuel|gas connection|street light|clean energy|led bulb|utilities|utility)\b/.test(hay)
-  ) {
-    cats.add("utility_sanitation");
-  }
+  scoreCategory(
+    "skills_employment",
+    /\b(skill|employment|job|jobs|unemploy|apprentice|internship|placement|recruitment|livelihood|vocational|iti|polytechnic|kaushal|rozgar|rojgar|labour|labor|construction worker|gig worker)\b/,
+    /\b(skill development|labour|labor|employment)\b/,
+    /\b(skill training|vocational training|apprenticeship|unemployment allowance|job placement|wage employment|construction worker)\b/,
+    isEducationCore ? 3 : 2
+  );
 
-  if (
-    /\b(woman|women|female|girl|girls|daughter|balika|kanya|mahila|widow|pregnant|lactating|mother|maternity|child|children|infant|newborn|adolescent|anganwadi|marriage|beti|stree|nari|single woman|girl child|child welfare|child care)\b/.test(hay)
-  ) {
-    cats.add("women_and_child");
+  scoreCategory(
+    "social_welfare_empowerment",
+    /\b(social welfare|social justice|empowerment|scheduled caste|scheduled tribe|\bsc\b|\bst\b|\bobc\b|minority|tribal|adivasi|bpl|ews|backward class|differently[- ]abled|disability|divyang|pwd|senior citizen|old age|elderly|widow|orphan|destitute|transgender|antyodaya|food security)\b/,
+    /\b(social justice|tribal affairs|minority affairs|welfare)\b/,
+    /\b(senior citizen|old age pension|widow pension|differently[- ]abled|benchmark disability|scheduled caste welfare|tribal welfare|ration card)\b/,
+    2
+  );
+
+  scoreCategory(
+    "sports_culture",
+    /\b(sport|sports|athlete|player|olympic|khelo|coach|stadium|tournament|championship|medal|culture|cultural|artist|artists|music|dance|theatre|theater|heritage|museum|folk|cinema|film|literature|author|writer|kala samman|sahitya samman|khel samman|festival)\b/,
+    /\b(sports|youth affairs|culture)\b/,
+    /\b(sportsperson|athlete|national championship|cultural troupe|performing arts|folk artist|literary award|museum grant)\b/,
+    isEducationCore || isFarmerCore ? 3 : 2
+  );
+
+  scoreCategory(
+    "transport_infrastructure",
+    /\b(transport|infrastructure|road|highway|railway|metro|electric vehicle|auto[- ]rickshaw|taxi|driving|bridge|port|shipping|waterway|airport|aviation|logistics|cold storage|warehouse|market yard|mandi|godown|industrial park|smart city)\b/,
+    /\b(road transport|railways|civil aviation|shipping|ports|urban development)\b/,
+    /\b(electric vehicle|cold storage|warehouse construction|bus pass|transport subsidy|road construction|logistics park)\b/,
+    2
+  );
+
+  scoreCategory(
+    "travel_tourism",
+    /\b(travel|tourism|tourist|pilgrim|pilgrimage|yatra|homestay|hospitality|heritage site|eco[- ]tourism|airfare|travel grant|excursion|international travel|overseas)\b/,
+    /\b(tourism|external affairs)\b/,
+    /\b(pilgrimage|homestay|tourism promotion|travel grant|international airfare|tour operator)\b/,
+    isEducationCore ? 3 : 2
+  );
+
+  scoreCategory(
+    "utility_sanitation",
+    /\b(sanitation|toilet|swachh|waste|garbage|sewage|drainage|drinking water|water supply|jal|tap water|electricity|power|energy|solar|renewable|biogas|lpg|cooking gas|ujjwala|cylinder|street light|clean energy|led bulb)\b/,
+    /\b(new and renewable energy|power|petroleum|drinking water|sanitation|jal shakti)\b/,
+    /\b(solar pump|solar rooftop|lpg connection|cooking gas|toilet construction|drinking water|biogas plant|sewage treatment)\b/,
+    2
+  );
+
+  // Women & Child: ONLY assign when title/ministry explicitly targets women/girl-child/maternity/childcare,
+  // OR body text explicitly describes it as exclusively for women/girls/widows/mothers (never from passing
+  // mentions of female students or unrelated scheme names like Kanyashree in exceptions!).
+  if (!cats.has("women_and_child")) {
+    const womenTitle = /\b(woman|women|female|girl|girls|daughter|balika|kanya|mahila|widow|pregnant|lactating|mother|maternity|child|children|infant|newborn|adolescent|anganwadi|marriage|beti|stree|nari|single woman|girl child|sukanya)\b/.test(title);
+    const womenMinistry = /\b(women and child|mahila|bal vikas)\b/.test(ministry);
+    const womenExclusiveBody = /\b(exclusively for (?:women|girls|female|widows|mothers)|only for (?:women|girls|female|widows|mothers)|girl child savings|maternity benefit|pregnant and lactating women|widow pension|marriage assistance for girls)\b/.test(strongHay);
+    if (womenTitle || womenMinistry || womenExclusiveBody) {
+      cats.add("women_and_child");
+    }
   }
 
   if (cats.size === 0) {
@@ -1417,7 +2249,13 @@ function loadBaseSchemesFromDisk(filePath: string, mtimeMs: number): SchemeRecor
     });
     const docsRequired = inferDocumentsRequired(documentsFull);
     const applicationSteps = parseApplicationSteps(howToApplyFull);
-    const benefitAmount = extractBenefitAmount(benefitsFull, name);
+    const benefitInfo = extractBenefitInfo(benefitsFull, name);
+    const benefitAmount = benefitInfo.display;
+    const linkInfo = classifySchemeLink({
+      source_url: safeLink,
+      apply_url: safeLink,
+      how_to_apply_full: howToApplyFull,
+    });
 
     const summaryText = detailsFull
       ? truncateText(detailsFull, 220)
@@ -1451,6 +2289,34 @@ function loadBaseSchemesFromDisk(filePath: string, mtimeMs: number): SchemeRecor
       primaryCategory: category,
     });
 
+    const scope = classifyApplicantAndScope({
+      name,
+      eligibility: eligibilityFull,
+      details: detailsFull,
+      ministry: stateOrMinistry,
+      groups: eligibilityGroups,
+    });
+    const ruleExtraction = inferEligibilityRules({
+      state: stateName,
+      isStateScheme: isState,
+      eligibility: eligibilityFull,
+      exclusions: exclusionsFull,
+      groups: eligibilityGroups,
+      scope,
+    });
+    const unresolvedConditions = detectUnresolvedConditions(
+      eligibilityFull,
+      exclusionsFull,
+      ruleExtraction.ageNotes
+    );
+    const ruleCoverage = buildRuleCoverage({
+      rules: ruleExtraction.rules,
+      eligibilityText: eligibilityFull,
+      exclusionsText: exclusionsFull,
+      scope,
+      unresolvedConditions,
+    });
+
     const record: SchemeRecord = {
       slug,
       category,
@@ -1481,14 +2347,14 @@ function loadBaseSchemesFromDisk(filePath: string, mtimeMs: number): SchemeRecor
         bn: benefitsBn && hasDominantScript(benefitsBn, "bn") ? truncateText(benefitsBn, 220) : benefitShort,
       },
       benefit_amount: benefitAmount,
+      benefit_info: benefitInfo,
+      link_info: linkInfo,
       eligibility_summary: eligibilityShort,
-      eligibility_rules: inferEligibilityRules({
-        state: stateName,
-        isStateScheme: isState,
-        eligibility: eligibilityFull,
-        groups: eligibilityGroups,
-      }),
+      eligibility_rules: ruleExtraction.rules,
       eligibility_groups: eligibilityGroups,
+      applicant_type: scope.applicantType,
+      beneficiary_type: scope.beneficiaryType,
+      rule_coverage: ruleCoverage,
       documents_required: docsRequired,
       application_steps: applicationSteps,
       faqs: [],

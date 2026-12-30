@@ -39,7 +39,11 @@ export interface LocalDiagnosisResult {
   documents_to_prepare: string[];
   appeal_draft: string;
   official_link: string;
+  official_link_label?: "official_portal" | "scheme_info_page" | "general_portal";
   matched_scheme_slug?: string;
+  scheme_identification_status?: "confirmed" | "multiple_matches" | "unknown";
+  possible_matches?: { slug: string; title: string; state_or_ministry: string }[];
+  identification_note?: string;
 }
 
 const GENERAL_KNOWLEDGE_KB: Record<
@@ -858,7 +862,40 @@ export function generateLocalSchemeChat(opts: {
   const direct_answer = comparison_table
     ? c.directComparison(comparison_table.headers.length - 1)
     : classified.intent === "category_exploration"
-      ? c.directCategoryOverview(best_matches.length + need_to_check.length, classified.relatedCategories.slice(0, 3).join(", "))
+      ? c.directCategoryOverview(
+          best_matches.length + need_to_check.length,
+          classified.relatedCategories
+            .slice(0, 3)
+            .map((cat) => {
+              if (opts.lang === "en") return cat;
+              const hiMap: Record<string, string> = {
+                "Education & Scholarships": "शिक्षा और छात्रवृत्ति",
+                "Banking & Financial Assistance": "बैंकिंग और वित्तीय सहायता",
+                "Employment & Skill Development": "रोज़गार और कौशल विकास",
+                "Agriculture & Rural Development": "कृषि और ग्रामीण विकास",
+                "Health & Wellness": "स्वास्थ्य सेवाएँ",
+                "Housing & Shelter": "आवास सहायता",
+                "Women & Child": "महिला एवं बाल कल्याण",
+                "Social Welfare": "सामाजिक कल्याण",
+                "Business & Entrepreneurship": "व्यवसाय और उद्यमिता",
+                "Senior Citizens & Pension": "वरिष्ठ नागरिक और पेंशन",
+              };
+              const bnMap: Record<string, string> = {
+                "Education & Scholarships": "শিক্ষা ও বৃত্তি",
+                "Banking & Financial Assistance": "ব্যাংকিং ও আর্থিক সহায়তা",
+                "Employment & Skill Development": "কর্মসংস্থান ও দক্ষতা উন্নয়ন",
+                "Agriculture & Rural Development": "কৃষি ও গ্রামোন্নয়ন",
+                "Health & Wellness": "স্বাস্থ্যসেবা",
+                "Housing & Shelter": "আবাসন সহায়তা",
+                "Women & Child": "নারী ও শিশু কল্যাণ",
+                "Social Welfare": "সামাজিক কল্যাণ",
+                "Business & Entrepreneurship": "ব্যবসা ও উদ্যোগ",
+                "Senior Citizens & Pension": "প্রবীণ নাগরিক ও পেনশন",
+              };
+              return (opts.lang === "hi" ? hiMap[cat] : bnMap[cat]) || cat;
+            })
+            .join(", ")
+        )
       : best_matches.length > 0
         ? c.directWithBest(best_matches.length)
         : c.directCheckOnly(need_to_check.length);
@@ -928,7 +965,7 @@ interface RejectionPattern {
 const REJECTION_PATTERNS: RejectionPattern[] = [
   {
     id: "ekyc",
-    regex: /\b(e[-\s]?kyc|kyc\s*(pending|incomplete|failed|not\s*done)|otp\s*verification|biometric)\b/i,
+    regex: /\b(e[-\s]?kyc|kyc\s*(pending|incomplete|failed|not\s*done)|otp\s*verification|biometric)\b|ई[\s-]*केवाईसी|কেওয়াইসি/i,
     severity: "fixable",
     text: {
       en: {
@@ -964,23 +1001,245 @@ const REJECTION_PATTERNS: RejectionPattern[] = [
     },
   },
   {
-    id: "aadhaar_dbt",
-    regex: /\b(aadhaar\s*(seed|seeding|link|npci|dbt|not\s*seeded)|npci|dbt|bank\s*(seed|account\s*inactive|ifsc|frozen|mismatch)|payment\s*failed)\b/i,
+    id: "income_certificate",
+    regex: /\b(income\s*cert(?:ificate)?|family\s*income\s*proof|annual\s*income\s*proof|income\s*proof)\b|आय\s*प्रमाण\s*पत्र|आय\s*प्रमाणपत्र|আয়ের\s*সনদ|আয়\s*সনদ|আয়ের\s*প্রমাণপত্র/i,
     severity: "fixable",
     text: {
       en: {
-        issue: "Bank account / Aadhaar DBT seeding issue",
-        explanation: "Direct Benefit Transfer (DBT) payments fail when your bank account is not seeded with Aadhaar in NPCI or when the IFSC/account details do not match.",
+        issue: "Income certificate issue (resubmission or verification required)",
+        explanation: "Your application is on hold or flagged because the submitted income certificate appears unclear, expired, missing, or needs re-verification.",
         steps: [
-          "Visit your bank branch and submit a request for Aadhaar seeding (DBT / NPCI mapper enablement).",
+          "Check the required financial year and issuing authority (e.g., Tehsildar / SDO / e-District portal) specified for the scheme.",
+          "Scan the original income certificate clearly with all seals, signatures, certificate number, and dates readable.",
+          "Re-upload the legible copy on the official portal and keep the acknowledgement slip.",
+        ],
+        docs: ["Valid & legible Income Certificate", "Application / Registration ID", "Aadhaar Card"],
+      },
+      hi: {
+        issue: "आय प्रमाणपत्र की समस्या (पुनः अपलोड या सत्यापन आवश्यक)",
+        explanation: "अपलोड किया गया आय प्रमाणपत्र अस्पष्ट, अवधि-समाप्त, अधूरा या सत्यापन योग्य नहीं होने के कारण आपका आवेदन लंबित/अस्वीकार किया गया प्रतीत होता है।",
+        steps: [
+          "योजना के लिए आवश्यक वित्तीय वर्ष और जारीकर्ता अधिकारी (तहसीलदार / SDO / ई-डिस्ट्रिक्ट) की पुष्टि करें।",
+          "मूल आय प्रमाणपत्र को स्पष्ट रूप से स्कैन करें ताकि मुहर, हस्ताक्षर, प्रमाणपत्र संख्या और तारीख साफ़ दिखाई दें।",
+          "आधिकारिक पोर्टल पर स्पष्ट प्रति दोबारा अपलोड करें और रसीद सँभालकर रखें।",
+        ],
+        docs: ["मान्य एवं स्पष्ट आय प्रमाणपत्र", "आवेदन / पंजीकरण संख्या", "आधार कार्ड"],
+      },
+      bn: {
+        issue: "আয়ের সনদ সংক্রান্ত সমস্যা (পুনরায় জমা বা যাচাই প্রয়োজন)",
+        explanation: "জমা দেওয়া আয়ের সনদটি অস্পষ্ট, মেয়াদোত্তীর্ণ, অনুপস্থিত বা যাচাইযোগ্য না হওয়ায় আপনার আবেদনটি আটকে বা স্থগিত রাখা হয়েছে।",
+        steps: [
+          "প্রকল্পের জন্য প্রয়োজনীয় অর্থবছর ও প্রদানকারী কর্তৃপক্ষ (BDO / SDO / ই-ডিস্ট্রিক্ট) যাচাই করুন।",
+          "মূল আয়ের সনদটি স্পষ্টভাবে স্ক্যান করুন যাতে সিল, স্বাক্ষর, সনদ নম্বর ও তারিখ পরিষ্কার বোঝা যায়।",
+          "সরকারি পোর্টালে স্পষ্ট কপি পুনরায় আপলোড করুন এবং রসিদ সংরক্ষণ করুন।",
+        ],
+        docs: ["বৈধ ও স্পষ্ট আয়ের সনদ", "আবেদন / রেজিস্ট্রেশন নম্বর", "আধার কার্ড"],
+      },
+    },
+  },
+  {
+    id: "unclear_document",
+    regex: /\b(illegible|blur(?:ry|red)?|unreadable|not\s*clear|unclear|poor\s*quality|low\s*resolution|faded|not\s*legible|resubmit\s*(?:a\s*)?(?:clear|legible))\b|अस्पष्ट|पठनीय|धुंधला|অস্পষ্ট|পঠনযোগ্য|ঝাপসা/i,
+    severity: "fixable",
+    text: {
+      en: {
+        issue: "Unclear or illegible uploaded document",
+        explanation: "One or more uploaded document images or PDFs could not be read clearly by the verification officer, so the application has been put on hold for resubmission.",
+        steps: [
+          "Take a well-lit, flat scan or photo of the original document with all four corners, stamps, and text sharply visible.",
+          "Save the file in the portal's accepted format and size limit (usually PDF/JPG) and preview it before uploading.",
+          "Resubmit through the official portal before the correction deadline closes.",
+        ],
+        docs: ["Clear scan/PDF of the flagged document", "Application / Reference number", "Original certificate for cross-check"],
+      },
+      hi: {
+        issue: "अपलोड किया गया दस्तावेज़ अस्पष्ट / अपठनीय है",
+        explanation: "अपलोड की गई फ़ाइल या फोटो साफ़ न होने के कारण सत्यापन अधिकारी विवरण नहीं पढ़ पाए, इसलिए आवेदन सुधार हेतु रोका गया है।",
+        steps: [
+          "मूल दस्तावेज़ का अच्छी रोशनी में सीधा और स्पष्ट स्कैन लें जिसमें चारों कोने, मुहर और सभी अक्षर साफ़ दिखें।",
+          "फ़ाइल को पोर्टल के मान्य फ़ॉर्मेट और आकार सीमा (PDF/JPG) में सहेजें और अपलोड से पहले प्रीव्यू करें।",
+          "समय-सीमा समाप्त होने से पहले आधिकारिक पोर्टल पर दोबारा अपलोड करें।",
+        ],
+        docs: ["चिह्नित दस्तावेज़ का स्पष्ट स्कैन/PDF", "आवेदन / संदर्भ संख्या", "जाँच हेतु मूल प्रमाणपत्र"],
+      },
+      bn: {
+        issue: "আপলোড করা নথি অস্পষ্ট বা অপঠনযোগ্য",
+        explanation: "আপলোড করা ছবি বা PDF পরিষ্কারভাবে পড়া না যাওয়ায় যাচাইকারী কর্মকর্তা আবেদনটি সংশোধনের জন্য আটকে রেখেছেন।",
+        steps: [
+          "পর্যাপ্ত আলোয় মূল নথির সোজা ও স্পষ্ট স্ক্যান নিন যাতে চার কোণা, সিল ও লেখা পরিষ্কার দেখা যায়।",
+          "পোর্টালের নির্ধারিত ফরম্যাট ও সাইজে (PDF/JPG) ফাইলটি সংরক্ষণ করে আপলোডের আগে প্রিভিউ দেখুন।",
+          "সংশোধনের শেষ তারিখের আগে সরকারি পোর্টালে পুনরায় জমা দিন।",
+        ],
+        docs: ["চিহ্নিত নথির স্পষ্ট স্ক্যান/PDF", "আবেদন / রেফারেন্স নম্বর", "যাচাইয়ের জন্য মূল সনদ"],
+      },
+    },
+  },
+  {
+    id: "expired_certificate",
+    regex: /\b(expired|outdated|old\s*cert(?:ificate)?|validity\s*over|financial\s*year\s*mismatch|invalid\s*date|past\s*validity)\b|अवधि\s*समाप्त|पुराना\s*प्रमाण|মেয়াদোত্তীর্ণ|পুরোনো\s*সনদ/i,
+    severity: "fixable",
+    text: {
+      en: {
+        issue: "Expired or outdated certificate",
+        explanation: "A submitted certificate (such as income, caste, or domicile) appears past its validity period or issued for an older financial year.",
+        steps: [
+          "Check the issue date and validity window required for the current application cycle.",
+          "Apply for a fresh certificate through your state e-District portal, Tehsildar, or SDO office.",
+          "Upload the renewed certificate once issued and confirm your application updates.",
+        ],
+        docs: ["Renewed valid certificate", "Previous certificate copy", "Aadhaar Card"],
+      },
+      hi: {
+        issue: "अवधि-समाप्त या पुराना प्रमाणपत्र",
+        explanation: "जमा किया गया प्रमाणपत्र (जैसे आय, जाति या निवास) पुराना या पिछले वित्तीय वर्ष का प्रतीत होता है।",
+        steps: [
+          "वर्तमान आवेदन चक्र के लिए आवश्यक जारी तिथि और वैधता अवधि जाँचें।",
+          "राज्य के ई-डिस्ट्रिक्ट पोर्टल, तहसीलदार या SDO कार्यालय से नया प्रमाणपत्र बनवाएँ।",
+          "नया प्रमाणपत्र प्राप्त होने पर पोर्टल पर अपलोड करें।",
+        ],
+        docs: ["नवीनतम वैध प्रमाणपत्र", "पुराने प्रमाणपत्र की प्रति", "आधार कार्ड"],
+      },
+      bn: {
+        issue: "মেয়াদোত্তীর্ণ বা পুরোনো সনদ",
+        explanation: "জমা দেওয়া সনদটি (যেমন আয়, জাতি বা বাসস্থান) মেয়াদোত্তীর্ণ বা আগের অর্থবছরের বলে মনে হচ্ছে।",
+        steps: [
+          "বর্তমান আবেদন চক্রের জন্য প্রয়োজনীয় ইস্যু তারিখ ও মেয়াদ যাচাই করুন।",
+          "রাজ্যের ই-ডিস্ট্রিক্ট পোর্টাল, BDO বা SDO অফিস থেকে নতুন সনদ সংগ্রহ করুন।",
+          "নতুন সনদটি পোর্টালে আপলোড করে স্ট্যাটাস যাচাই করুন।",
+        ],
+        docs: ["নতুন বৈধ সনদ", "পুরোনো সনদের কপি", "আধার কার্ড"],
+      },
+    },
+  },
+  {
+    id: "missing_document",
+    regex: /\b(missing\s*(?:doc|document|cert|file|copy|attachment)|not\s*uploaded|not\s*attached|upload\s*pending|caste\s*cert|category\s*cert|domicile|residence\s*cert)\b|दस्तावेज़\s*गायब|अपलोड\s*नहीं|जाति\s*प्रमाण|निवास\s*प्रमाण|নথি\s*অনুপস্থিত|আপলোড\s*করা\s*হয়নি|জাতিগত\s*সনদ|বাসস্থান\s*সনদ/i,
+    severity: "fixable",
+    text: {
+      en: {
+        issue: "Missing required document or certificate",
+        explanation: "One or more mandatory supporting documents appear not to have been uploaded or attached with your application.",
+        steps: [
+          "Review the rejection remark to identify the exact missing certificate or attachment.",
+          "Prepare a valid, clearly scanned copy from the relevant issuing authority.",
+          "Upload the missing file under the document correction section on the official portal.",
+        ],
+        docs: ["Missing mandatory certificate (Caste / Domicile / Other)", "Aadhaar Card", "Application acknowledgement"],
+      },
+      hi: {
+        issue: "आवश्यक दस्तावेज़ या प्रमाणपत्र गायब है",
+        explanation: "आवेदन के साथ एक या अधिक अनिवार्य सहायक दस्तावेज़ अपलोड या संलग्न नहीं पाए गए हैं।",
+        steps: [
+          "नोटिस में उल्लिखित सटीक गायब दस्तावेज़ या प्रमाणपत्र की पहचान करें।",
+          "संबंधित जारीकर्ता अधिकारी से प्राप्त मान्य दस्तावेज़ का स्पष्ट स्कैन तैयार रखें।",
+          "आधिकारिक पोर्टल पर सुधार अनुभाग में दस्तावेज़ अपलोड करें।",
+        ],
+        docs: ["अनुपस्थित अनिवार्य प्रमाणपत्र (जाति / निवास / अन्य)", "आधार कार्ड", "आवेदन रसीद"],
+      },
+      bn: {
+        issue: "প্রয়োজনীয় নথি বা সনদ অনুপস্থিত",
+        explanation: "আবেদনের সাথে এক বা একাধিক আবশ্যিক সহায়ক নথি আপলোড বা সংযুক্ত করা হয়নি।",
+        steps: [
+          "নোটিশ থেকে ঠিক কোন নথি বা সনদটি বাদ পড়েছে তা চিহ্নিত করুন।",
+          "সংশ্লিষ্ট কর্তৃপক্ষের ইস্যু করা বৈধ নথির স্পষ্ট স্ক্যান প্রস্তুত করুন।",
+          "সরকারি পোর্টালের সংশোধন বিভাগে নথিটি আপলোড করুন।",
+        ],
+        docs: ["বাদ পড়া আবশ্যিক সনদ (জাতি / বাসস্থান / অন্যান্য)", "আধার কার্ড", "আবেদন রসিদ"],
+      },
+    },
+  },
+  {
+    id: "name_dob_mismatch",
+    regex: /\b(name\s*mismatch|spelling\s*mismatch|dob\s*mismatch|date\s*of\s*birth\s*mismatch|father'?s?\s*name\s*mismatch|demographic\s*mismatch|details?\s*do\s*not\s*match)\b|नाम\s*(मेल|गलत|अंतर|बेमेल)|जन्मतिथि\s*मेल|নামের\s*অমিল|বানান\s*ভুল|জন্মতারিখের\s*অমিল/i,
+    severity: "fixable",
+    text: {
+      en: {
+        issue: "Name, spelling, or date-of-birth mismatch",
+        explanation: "Your details on the application do not match Aadhaar, bank records, or supporting certificates, causing automated or manual verification to fail.",
+        steps: [
+          "Compare your name, parent's name, and date of birth across Aadhaar, bank passbook, marksheet, and scheme application.",
+          "Update the incorrect record (for example at an Aadhaar Seva Kendra, bank branch, or issuing office) so all documents match exactly.",
+          "Re-verify or resubmit your corrected details on the official portal.",
+        ],
+        docs: ["Aadhaar Card", "10th Marksheet / Birth Certificate", "Bank Passbook or flagged certificate"],
+      },
+      hi: {
+        issue: "नाम, वर्तनी या जन्मतिथि का मेल न खाना",
+        explanation: "आवेदन में दर्ज विवरण आधार, बैंक पासबुक या प्रमाणपत्रों से पूरी तरह मेल नहीं खा रहे हैं, इसलिए सत्यापन रुक गया है।",
+        steps: [
+          "आधार, बैंक पासबुक, मार्कशीट और आवेदन फॉर्म में नाम, पिता का नाम और जन्मतिथि मिलाएँ।",
+          "जिस दस्तावेज़ में त्रुटि हो (आधार सेवा केंद्र, बैंक शाखा या संबंधित कार्यालय) वहाँ उसे सुधरवाएँ।",
+          "सुधार के बाद आधिकारिक पोर्टल पर विवरण दोबारा सत्यापित करें।",
+        ],
+        docs: ["आधार कार्ड", "10वीं की मार्कशीट / जन्म प्रमाणपत्र", "बैंक पासबुक या संबंधित प्रमाणपत्र"],
+      },
+      bn: {
+        issue: "নাম, বানান বা জন্মতারিখের অমিল",
+        explanation: "আবেদনে দেওয়া তথ্যের সাথে আধার, ব্যাঙ্ক পাসবুক বা সনদের তথ্যের মিল না থাকায় যাচাই প্রক্রিয়া আটকে গেছে।",
+        steps: [
+          "আধার, ব্যাঙ্ক পাসবুক, মার্কশিট ও আবেদনপত্রে নিজের নাম, পিতার নাম এবং জন্মতারিখ মিলিয়ে দেখুন।",
+          "যে নথিতে ভুল আছে (আধার কেন্দ্র, ব্যাঙ্ক বা সংশ্লিষ্ট অফিস) সেখান থেকে সংশোধন করান।",
+          "সংশোধনের পর সরকারি পোর্টালে তথ্য পুনরায় যাচাই করুন।",
+        ],
+        docs: ["আধার কার্ড", "মাধ্যমিক অ্যাডমিট / জন্ম সনদ", "ব্যাঙ্ক পাসবুক বা সংশ্লিষ্ট সনদ"],
+      },
+    },
+  },
+  {
+    id: "bank_account_ifsc",
+    regex: /\b(ifsc|invalid\s*account|wrong\s*account|account\s*number|closed\s*account|dormant\s*account|inactive\s*account|account\s*frozen|pfms\s*reject|payment\s*failed|bank\s*detail)\b|आईएफएससी|खाता\s*संख्या|खाता\s*बंद|অ্যাকাউন্ট\s*নম্বর|আইএফএসসি|পেমেন্ট\s*ব্যর্থ/i,
+    severity: "fixable",
+    text: {
+      en: {
+        issue: "Bank account or IFSC detail verification error",
+        explanation: "The bank account number, IFSC code, or account status could not be validated by the payment gateway (e.g., PFMS), preventing benefit transfer.",
+        steps: [
+          "Confirm your account number, updated IFSC (especially after bank mergers), and that the account is active (not dormant/frozen).",
+          "Check that the account is in the applicant's own name (not a mismatched joint/minor account if prohibited).",
+          "Update the verified bank details on the official portal and track PFMS validation status.",
+        ],
+        docs: ["Updated Bank Passbook / Cancelled Cheque", "Aadhaar Card", "Bank KYC confirmation if account was dormant"],
+      },
+      hi: {
+        issue: "बैंक खाता संख्या या IFSC विवरण सत्यापन त्रुटि",
+        explanation: "भुगतान प्रणाली (जैसे PFMS) द्वारा खाता संख्या, IFSC कोड या खाता स्थिति सत्यापित न होने के कारण भुगतान अटका है।",
+        steps: [
+          "बैंक पासबुक से सही खाता संख्या, नया IFSC कोड (बैंक विलय के बाद बदला हो सकता है) और खाता सक्रिय होने की पुष्टि करें।",
+          "सुनिश्चित करें कि खाता आवेदक के ही नाम से है।",
+          "आधिकारिक पोर्टल पर सही बैंक विवरण अपडेट कर PFMS स्थिति जाँचें।",
+        ],
+        docs: ["अद्यतन बैंक पासबुक / रद्द चेक", "आधार कार्ड", "खाता निष्क्रिय था तो बैंक KYC पुष्टि"],
+      },
+      bn: {
+        issue: "ব্যাঙ্ক অ্যাকাউন্ট নম্বর বা IFSC যাচাই ত্রুটি",
+        explanation: "পেমেন্ট সিস্টেমে (যেমন PFMS) অ্যাকাউন্ট নম্বর, IFSC কোড বা অ্যাকাউন্টের সক্রিয় অবস্থা যাচাই না হওয়ায় টাকা পাঠানো যায়নি।",
+        steps: [
+          "পাসবুক থেকে সঠিক অ্যাকাউন্ট নম্বর, বর্তমান IFSC কোড এবং অ্যাকাউন্টটি সক্রিয় কিনা নিশ্চিত করুন।",
+          "অ্যাকাউন্টটি আবেদনকারীর নিজস্ব নামে রয়েছে কিনা যাচাই করুন।",
+          "সরকারি পোর্টালে সঠিক ব্যাঙ্ক তথ্য আপডেট করে PFMS স্ট্যাটাস দেখুন।",
+        ],
+        docs: ["হালনাগাদ ব্যাঙ্ক পাসবুক / বাতিল চেক", "আধার কার্ড", "প্রয়োজনে ব্যাঙ্ক KYC নিশ্চিতকরণ"],
+      },
+    },
+  },
+  {
+    id: "aadhaar_dbt",
+    regex: /\b(aadhaar\s*(?:seed|seeding|link|npci|dbt|not\s*seeded|unmapped|inactive|mismatch)|npci|dbt|bank\s*(?:seed|verif)|verification\s*by\s*bank)\b|बैंक\s*(खाता|सीडिंग|सत्यापन)|आधार\s*(सीडिंग|लिंक)|ব্যাংক|ব্যাঙ্ক|আধার\s*সিডিং/i,
+    severity: "fixable",
+    text: {
+      en: {
+        issue: "Bank verification / Aadhaar DBT seeding issue",
+        explanation: "Direct Benefit Transfer (DBT) payments fail when your bank account is not seeded with Aadhaar in NPCI or when bank verification is still pending.",
+        steps: [
+          "Visit your bank branch and submit a request for Aadhaar seeding (NPCI / DBT mapper enablement).",
           "Confirm that your account is active, KYC-verified, and matches your name exactly as on Aadhaar.",
-          "Re-verify your bank status on the scheme portal after the bank confirms seeding.",
+          "Re-verify your bank/DBT status on the scheme portal after your bank confirms seeding.",
         ],
         docs: ["Bank Passbook / Cancelled Cheque", "Aadhaar Card", "DBT / NPCI seeding request form"],
       },
       hi: {
-        issue: "बैंक खाता / आधार DBT सीडिंग समस्या",
-        explanation: "जब बैंक खाता NPCI/DBT में आधार से सीड नहीं होता या IFSC/खाता विवरण मेल नहीं खाता, तो भुगतान रुक जाता है।",
+        issue: "बैंक सत्यापन / आधार DBT सीडिंग समस्या",
+        explanation: "जब बैंक खाता NPCI/DBT में आधार से सीड नहीं होता या बैंक सत्यापन लंबित होता है, तो भुगतान रुक जाता है।",
         steps: [
           "अपनी बैंक शाखा में जाकर आधार सीडिंग (NPCI / DBT लिंकिंग) का आवेदन दें।",
           "सुनिश्चित करें कि आपका खाता सक्रिय है और नाम आधार से बिल्कुल मेल खाता है।",
@@ -989,14 +1248,125 @@ const REJECTION_PATTERNS: RejectionPattern[] = [
         docs: ["बैंक पासबुक / रद्द चेक", "आधार कार्ड", "DBT / NPCI सीडिंग फ़ॉर्म"],
       },
       bn: {
-        issue: "ব্যাঙ্ক অ্যাকাউন্ট / আধার DBT সিডিং সমস্যা",
-        explanation: "ব্যাঙ্ক অ্যাকাউন্ট NPCI/DBT-তে আধারের সাথে সিড করা না থাকলে বা IFSC/অ্যাকাউন্টের তথ্য না মিললে পেমেন্ট আটকে যায়।",
+        issue: "ব্যাঙ্ক যাচাই / আধার DBT সিডিং সমস্যা",
+        explanation: "ব্যাঙ্ক অ্যাকাউন্ট NPCI/DBT-তে আধারের সাথে সিড করা না থাকলে বা ব্যাঙ্ক যাচাই বাকি থাকলে পেমেন্ট আটকে যায়।",
         steps: [
           "আপনার ব্যাঙ্ক শাখায় গিয়ে আধার সিডিং (NPCI / DBT লিঙ্কিং) এর আবেদন জমা দিন।",
           "অ্যাকাউন্টটি সক্রিয় কিনা এবং নাম আধারের সাথে হুবহু মিলছে কিনা নিশ্চিত করুন।",
           "ব্যাঙ্ক নিশ্চিত করার পর পোর্টালে পেমেন্টের অবস্থা পুনরায় যাচাই করুন।",
         ],
         docs: ["ব্যাঙ্ক পাসবুক / বাতিল চেক", "আধার কার্ড", "DBT / NPCI সিডিং ফর্ম"],
+      },
+    },
+  },
+  {
+    id: "institution_verification",
+    regex: /\b(institute|institution|school|college|university|head\s*of\s*institution|hoi|nodal\s*officer|ino|bonafide|enrollment\s*verif|marksheet\s*verif)\b|संस्थान\s*सत्यापन|विद्यालय|महाविद्यालय|প্রতিষ্ঠান\s*যাচাই|কলেজ|স্কুল/i,
+    severity: "verification_needed",
+    text: {
+      en: {
+        issue: "Institution / nodal officer verification pending",
+        explanation: "Your application requires verification or approval from your school, college, institute nodal officer (INO), or head of institution (HOI).",
+        steps: [
+          "Contact your school or college's scholarship/nodal officer with your application printout and original documents.",
+          "Request them to verify your enrollment, attendance, course, and bonafide details on the official portal before the institute deadline.",
+          "Confirm on the portal that the status changes from pending at institute level to forwarded/verified.",
+        ],
+        docs: ["Application printout", "Bonafide / Enrollment Certificate", "Latest Marksheet & Fee Receipt"],
+      },
+      hi: {
+        issue: "संस्थान / नोडल अधिकारी सत्यापन लंबित है",
+        explanation: "आवेदन को आगे बढ़ाने के लिए आपके स्कूल, कॉलेज या संस्थान के नोडल अधिकारी (INO / HOI) द्वारा सत्यापन आवश्यक है।",
+        steps: [
+          "आवेदन प्रिंटआउट और मूल दस्तावेज़ लेकर अपने स्कूल/कॉलेज के छात्रवृत्ति या नोडल अधिकारी से मिलें।",
+          "समय-सीमा से पहले पोर्टल पर नामांकन, कोर्स और बोनाफाइड विवरण सत्यापित करने का अनुरोध करें।",
+          "पोर्टल पर स्थिति बदलकर आगे अग्रेषित (forwarded/verified) होने की पुष्टि करें।",
+        ],
+        docs: ["आवेदन का प्रिंटआउट", "बोनाफाइड / नामांकन प्रमाणपत्र", "नवीनतम मार्कशीट और शुल्क रसीद"],
+      },
+      bn: {
+        issue: "প্রতিষ্ঠান / নোডাল অফিসার যাচাই বাকি আছে",
+        explanation: "আপনার আবেদন এগিয়ে নিতে স্কুল, কলেজ বা প্রতিষ্ঠানের নোডাল অফিসার (INO / HOI) কর্তৃক যাচাই ও অনুমোদন প্রয়োজন।",
+        steps: [
+          "আবেদনের প্রিন্টআউট ও মূল নথি নিয়ে আপনার স্কুল বা কলেজের স্কলারশিপ/নোডাল অফিসারের সাথে যোগাযোগ করুন।",
+          "নির্ধারিত তারিখের আগে পোর্টালে ভর্তি, কোর্স ও বোনাফাইড তথ্য যাচাই করতে অনুরোধ করুন।",
+          "পোর্টালে স্ট্যাটাস পরিবর্তন হয়ে forwarded/verified হয়েছে কিনা নিশ্চিত করুন।",
+        ],
+        docs: ["আবেদনের প্রিন্টআউট", "বোনাফাইড / ভর্তির প্রমাণপত্র", "সাম্প্রতিক মার্কশিট ও ফি রসিদ"],
+      },
+    },
+  },
+  {
+    id: "incomplete_application",
+    regex: /\b(incomplete\s*app|incomplete\s*form|partially\s*filled|draft|not\s*final\s*submit|signature\s*missing|photo\s*missing|unsigned|declaration\s*not\s*signed)\b|अधूरा\s*आवेदन|हस्ताक्षर\s*नहीं|ফর্ম\s*অসম্পূর্ণ|স্বাক্ষর\s*নেই/i,
+    severity: "fixable",
+    text: {
+      en: {
+        issue: "Incomplete application form or missing signature/photo",
+        explanation: "The application appears missing mandatory fields, a final submission confirmation, a photograph, or a signed declaration.",
+        steps: [
+          "Open your application on the official portal and review every section for blank fields or unsubmitted drafts.",
+          "Upload the required passport photo, signature, or signed declaration in the specified format.",
+          "Click final submit and download the updated acknowledgement receipt.",
+        ],
+        docs: ["Recent passport-size photograph", "Scanned signature", "Signed self-declaration (if required)"],
+      },
+      hi: {
+        issue: "अधूरा आवेदन फ़ॉर्म या हस्ताक्षर/फोटो गायब",
+        explanation: "आवेदन में कोई अनिवार्य फ़ील्ड, अंतिम सबमिशन, फोटो या हस्ताक्षरित घोषणा-पत्र छूटा हुआ प्रतीत होता है।",
+        steps: [
+          "आधिकारिक पोर्टल पर आवेदन खोलें और प्रत्येक भाग में खाली फ़ील्ड या ड्राफ़्ट स्थिति की जाँच करें।",
+          "आवश्यक पासपोर्ट फोटो, हस्ताक्षर या हस्ताक्षरित घोषणा-पत्र सही फ़ॉर्मेट में अपलोड करें।",
+          "अंतिम सबमिट कर नई रसीद डाउनलोड करें।",
+        ],
+        docs: ["नवीनतम पासपोर्ट आकार फोटो", "स्कैन किए गए हस्ताक्षर", "हस्ताक्षरित स्व-घोषणापत्र (यदि आवश्यक हो)"],
+      },
+      bn: {
+        issue: "অসম্পূর্ণ আবেদনপত্র বা স্বাক্ষর/ছবি অনুপস্থিত",
+        explanation: "আবেদনে কোনো আবশ্যিক তথ্য, চূড়ান্ত সাবমিট, ছবি বা স্বাক্ষরিত ঘোষণাপত্র বাদ পড়েছে বলে মনে হচ্ছে।",
+        steps: [
+          "সরকারি পোর্টালে আবেদন খুলে প্রতিটি অংশে ফাঁকা ঘর বা ড্রাফট অবস্থা পরীক্ষা করুন।",
+          "নির্ধারিত ফরম্যাটে পাসপোর্ট ছবি, স্বাক্ষর বা স্বাক্ষরিত ঘোষণাপত্র আপলোড করুন।",
+          "চূড়ান্ত সাবমিট করে হালনাগাদ রসিদ ডাউনলোড করুন।",
+        ],
+        docs: ["সাম্প্রতিক পাসপোর্ট সাইজের ছবি", "স্ক্যান করা স্বাক্ষর", "স্বাক্ষরিত ঘোষণাপত্র (প্রয়োজনে)"],
+      },
+    },
+  },
+  {
+    id: "duplicate_application",
+    regex: /\b(duplicate|already\s*beneficiary|already\s*registered|already\s*exists|multiple\s*application|double\s*benefit|availing\s*another)\b|डुप्लीकेट|पहले\s*से\s*लाभार्थी|दोबारा\s*आवेदन|ডুপ্লিকেট|একাধিক\s*আবেদন|আগে\s*থেকেই\s*নথিভুক্ত/i,
+    severity: "verification_needed",
+    text: {
+      en: {
+        issue: "Duplicate application or existing beneficiary record",
+        explanation: "The system flagged a matching Aadhaar, mobile, bank, or applicant record already registered under this or a restricted overlapping scheme.",
+        steps: [
+          "Check whether you accidentally submitted two applications (or a renewal vs fresh application) or are already receiving another overlapping benefit.",
+          "If this is an error, collect your ID proof and prior status screenshot and submit a clarification/grievance to the nodal office.",
+          "Do not submit another fresh application before the duplicate flag is cleared.",
+        ],
+        docs: ["Aadhaar Card", "Application acknowledgement ID(s)", "Screenshot showing the duplicate flag"],
+      },
+      hi: {
+        issue: "डुप्लीकेट आवेदन या पहले से मौजूद लाभार्थी रिकॉर्ड",
+        explanation: "सिस्टम में आपके आधार, मोबाइल या बैंक विवरण से मिलता-जुलता कोई अन्य आवेदन या मौजूदा लाभार्थी रिकॉर्ड मिला है।",
+        steps: [
+          "जाँचें कि कहीं गलती से दो आवेदन (या रिन्यूअल की जगह नया आवेदन) जमा नहीं हुए या कोई समान योजना पहले से चालू तो नहीं है।",
+          "यदि यह त्रुटि है, तो पहचान प्रमाण और स्टेटस स्क्रीनशॉट के साथ नोडल कार्यालय में स्पष्टीकरण दर्ज करें।",
+          "डुप्लीकेट फ्लैग हटने से पहले नया आवेदन दोबारा न भरें।",
+        ],
+        docs: ["आधार कार्ड", "आवेदन रसीद / संदर्भ संख्या", "डुप्लीकेट संदेश का स्क्रीनशॉट"],
+      },
+      bn: {
+        issue: "ডুপ্লিকেট আবেদন বা আগে থেকে নথিভুক্ত রেকর্ড",
+        explanation: "সিস্টেমে আপনার আধার, মোবাইল বা ব্যাঙ্ক তথ্যের সাথে মিল থাকা অন্য একটি আবেদন বা চলমান সুবিধা পাওয়া গেছে।",
+        steps: [
+          "ভুলবশত দুটি আবেদন (বা রিনিউয়ালের বদলে নতুন আবেদন) জমা পড়েছে কিনা বা অন্য কোনো সমধর্মী সুবিধা চালু আছে কিনা যাচাই করুন।",
+          "ভুলবশত হয়ে থাকলে পরিচয়পত্র ও স্ক্রিনশটসহ নোডাল অফিসে অভিযোগ জমা দিন।",
+          "ডুপ্লিকেট চিহ্ন না ওঠা পর্যন্ত পুনরায় নতুন আবেদন করবেন না।",
+        ],
+        docs: ["আধার কার্ড", "আবেদন রসিদ / রেফারেন্স নম্বর", "ডুপ্লিকেট বার্তার স্ক্রিনশট"],
       },
     },
   },
@@ -1038,73 +1408,73 @@ const REJECTION_PATTERNS: RejectionPattern[] = [
     },
   },
   {
-    id: "docs_income_caste",
-    regex: /\b(income\s*cert|caste\s*cert|category\s*cert|domicile|residence\s*cert|document\s*(missing|blur|invalid|expired|mismatch|not\s*clear|incomplete)|name\s*mismatch|dob\s*mismatch)\b/i,
+    id: "document_general",
+    regex: /\b(document\s*(?:invalid|mismatch|issue|verif|error|rejected|required)|resubmit)\b|दस्तावेज़|প্রমাণপত্র|নথি/i,
     severity: "fixable",
     text: {
       en: {
-        issue: "Supporting document missing, expired, or mismatched",
-        explanation: "One or more uploaded certificates (income, caste, domicile, or identity) appear incomplete, unreadable, expired, or inconsistent with your application details.",
+        issue: "Supporting document needs correction or resubmission",
+        explanation: "A supporting document attached to your application requires correction, re-verification, or clearer resubmission before approval.",
         steps: [
-          "Check which exact certificate or field (name, date of birth, validity year) was flagged in the notice.",
-          "Obtain a clear, valid certificate from the issuing authority (Tehsildar / SDO / e-District portal) with matching spelling.",
-          "Re-upload a legible scan/PDF before the resubmission window closes.",
+          "Check the portal remark to confirm which exact document needs updating.",
+          "Obtain a valid, matching certificate and scan it clearly in the required file format.",
+          "Resubmit the updated file on the official portal and track verification status.",
         ],
-        docs: ["Valid Income / Caste / Domicile Certificate", "Aadhaar Card", "Clear scan of application acknowledgement"],
+        docs: ["Flagged supporting certificate", "Aadhaar Card", "Application acknowledgement"],
       },
       hi: {
-        issue: "सहायक दस्तावेज़ गायब, पुराना या बेमेल है",
-        explanation: "अपलोड किया गया कोई प्रमाणपत्र (आय, जाति, निवास या पहचान) अधूरा, अस्पष्ट, अवधि-समाप्त या आवेदन विवरण से भिन्न प्रतीत होता है।",
+        issue: "सहायक दस्तावेज़ में सुधार या पुनः अपलोड आवश्यक",
+        explanation: "आवेदन के साथ जुड़े किसी सहायक दस्तावेज़ को स्वीकृति से पहले सुधारने या स्पष्ट रूप से दोबारा जमा करने की आवश्यकता है।",
         steps: [
-          "नोटिस में चिह्नित सटीक प्रमाणपत्र या फ़ील्ड (नाम, जन्मतिथि, वैधता वर्ष) की जाँच करें।",
-          "तहसीलदार / SDO / ई-डिस्ट्रिक्ट पोर्टल से सही वर्तनी वाला नया प्रमाणपत्र प्राप्त करें।",
-          "समय-सीमा से पहले स्पष्ट स्कैन/PDF दोबारा अपलोड करें।",
+          "पोर्टल रिमार्क देखकर पुष्टि करें कि कौन-सा दस्तावेज़ अपडेट करना है।",
+          "मान्य और सही विवरण वाला प्रमाणपत्र प्राप्त कर स्पष्ट रूप से स्कैन करें।",
+          "आधिकारिक पोर्टल पर नया दस्तावेज़ अपलोड कर स्थिति ट्रैक करें।",
         ],
-        docs: ["मान्य आय / जाति / निवास प्रमाणपत्र", "आधार कार्ड", "आवेदन रसीद की स्पष्ट प्रति"],
+        docs: ["चिह्नित सहायक प्रमाणपत्र", "आधार कार्ड", "आवेदन रसीद"],
       },
       bn: {
-        issue: "সহায়ক নথি অনুপস্থিত, মেয়াদোত্তীর্ণ বা অমিল",
-        explanation: "আপলোড করা এক বা একাধিক সনদ (আয়, জাতি, বাসস্থান বা পরিচয়পত্র) অস্পষ্ট, মেয়াদোত্তীর্ণ বা আবেদনের তথ্যের সাথে অমিল রয়েছে।",
+        issue: "সহায়ক নথি সংশোধন বা পুনরায় জমা দেওয়া প্রয়োজন",
+        explanation: "আবেদনের সাথে যুক্ত কোনো একটি সহায়ক নথি অনুমোদনের আগে সংশোধন বা স্পষ্টভাবে পুনরায় আপলোড করা প্রয়োজন।",
         steps: [
-          "নোটিশে কোন সনদ বা তথ্য (নাম, জন্মতারিখ, মেয়াদ) নিয়ে আপত্তি উঠেছে তা দেখুন।",
-          "সঠিক বানানসহ সংশ্লিষ্ট কর্তৃপক্ষ (BDO / SDO / ই-ডিস্ট্রিক্ট পোর্টাল) থেকে বৈধ সনদ সংগ্রহ করুন।",
-          "নির্ধারিত সময়ের মধ্যে স্পষ্ট স্ক্যান/PDF পুনরায় আপলোড করুন।",
+          "পোর্টালের মন্তব্য দেখে নিশ্চিত করুন কোন নথিটি আপডেট করতে হবে।",
+          "বৈধ ও সঠিক তথ্যযুক্ত সনদটি স্পষ্টভাবে স্ক্যান করুন।",
+          "সরকারি পোর্টালে আপডেট করা ফাইল জমা দিয়ে স্ট্যাটাস লক্ষ্য করুন।",
         ],
-        docs: ["বৈধ আয় / জাতি / বাসস্থান সনদ", "আধার কার্ড", "আবেদন রসিদের স্পষ্ট কপি"],
+        docs: ["চিহ্নিত সহায়ক সনদ", "আধার কার্ড", "আবেদন রসিদ"],
       },
     },
   },
   {
     id: "ineligible_rule",
-    regex: /\b(income\s*tax|ineligible|not\s*eligible|exceeds?\s*income|age\s*limit|duplicate|already\s*beneficiary|excluded)\b/i,
+    regex: /\b(income\s*tax|ineligible|not\s*eligible|exceeds?\s*income|age\s*limit|excluded|criteria\s*not\s*met|rejected\s*due\s*to)\b|अस्वीकृत|अपात्र|आयु\s*सीमा|প্রত্যাখ্যাত|অযোগ্য|বাতিল/i,
     severity: "ineligible",
     text: {
       en: {
-        issue: "Possible eligibility rule or duplicate-record conflict",
-        explanation: "The notice indicates that the application may not meet a mandatory scheme rule (such as income ceiling, age limit, tax status) or matches an existing beneficiary record.",
+        issue: "Eligibility rule clarification required",
+        explanation: "The notice indicates that the application may not meet a mandatory scheme rule (such as income ceiling, age limit, or exclusion criteria). Official verification is recommended.",
         steps: [
-          "Review the scheme's official eligibility and exclusion rules carefully to verify whether the rejection applies to you.",
-          "If this is a mistake (for example, a wrong PAN/tax flag or incorrect income entry), gather supporting proof and file a grievance.",
-          "If you do not qualify for this scheme, browse SchemeSaathi for alternative central or state schemes.",
+          "Review the scheme's official eligibility and exclusion rules carefully to confirm whether the rule applies to you.",
+          "If this is a mistake (for example, an incorrect income or tax flag), gather supporting proof and submit a grievance.",
+          "If you do not qualify for this scheme, explore alternative central or state schemes on SchemeSaathi.",
         ],
         docs: ["Latest Income Certificate", "Identity proof", "Official rejection notice copy"],
       },
       hi: {
-        issue: "पात्रता नियम या डुप्लीकेट रिकॉर्ड की समस्या",
-        explanation: "नोटिस के अनुसार आवेदन किसी अनिवार्य पात्रता नियम (आय सीमा, आयु, आयकर स्थिति) को पूरा नहीं कर रहा या पहले से एक रिकॉर्ड मौजूद है।",
+        issue: "पात्रता नियम पर स्पष्टीकरण आवश्यक",
+        explanation: "नोटिस के अनुसार आवेदन किसी अनिवार्य पात्रता नियम (आय सीमा, आयु सीमा या अपवाद शर्त) को पूरा नहीं कर रहा हो सकता है।",
         steps: [
           "आधिकारिक पात्रता और अपवाद नियमों को ध्यान से पढ़ें कि यह अस्वीकृति आप पर लागू होती है या नहीं।",
-          "यदि यह गलती से हुआ है (जैसे गलत आय प्रविष्टि या डुप्लीकेट नाम), तो प्रमाण सहित शिकायत दर्ज करें।",
+          "यदि यह गलती से हुआ है (जैसे गलत आय प्रविष्टि या टैक्स फ्लैग), तो प्रमाण सहित शिकायत दर्ज करें।",
           "यदि आप इस योजना के पात्र नहीं हैं, तो स्कीमसाथी पर अन्य वैकल्पिक योजनाएँ खोजें।",
         ],
         docs: ["नवीनतम आय प्रमाणपत्र", "पहचान प्रमाण", "आधिकारिक अस्वीकृति नोटिस की प्रति"],
       },
       bn: {
-        issue: "যোগ্যতার শর্ত বা ডুপ্লিকেট রেকর্ডের সমস্যা",
-        explanation: "নোটিশ অনুযায়ী আবেদনটি কোনো আবশ্যিক শর্ত (আয়ের সীমা, বয়স, আয়কর অবস্থা) পূরণ নাও করতে পারে বা আগে থেকেই একই রেকর্ড থাকতে পারে।",
+        issue: "যোগ্যতার শর্ত সম্পর্কে স্পষ্টীকরণ প্রয়োজন",
+        explanation: "নোটিশ অনুযায়ী আবেদনটি কোনো আবশ্যিক শর্ত (আয়ের সীমা, বয়সসীমা বা বাতিলের শর্ত) পূরণ নাও করতে পারে।",
         steps: [
           "প্রকল্পের সরকারি যোগ্যতা ও বাতিলের নিয়মগুলি ভালোভাবে মিলিয়ে দেখুন।",
-          "ভুলবশত এটি হলে (যেমন ভুল আয় তথ্য বা একই নামের অন্য ব্যক্তি), প্রমাণসহ অভিযোগ জমা দিন।",
+          "ভুলবশত এটি হলে (যেমন ভুল আয় তথ্য), প্রমাণসহ অভিযোগ জমা দিন।",
           "এই প্রকল্পের যোগ্য না হলে স্কিমসাথীতে বিকল্প কেন্দ্রীয় বা রাজ্য প্রকল্প খুঁজুন।",
         ],
         docs: ["সাম্প্রতিক আয়ের সনদ", "পরিচয়পত্র", "সরকারি বাতিল নোটিশের কপি"],
@@ -1113,20 +1483,184 @@ const REJECTION_PATTERNS: RejectionPattern[] = [
   },
 ];
 
+export function matchRejectionPattern(noticeText: string): { id: string; severity: "fixable" | "verification_needed" | "ineligible" } | null {
+  const matched = REJECTION_PATTERNS.find((p) => p.regex.test(noticeText));
+  return matched ? { id: matched.id, severity: matched.severity } : null;
+}
+
+export function canAnswerConceptLocally(classified: ClassifiedQuery): boolean {
+  const matchedKbTopic = classified.knowledgeTopics.find((t) => Boolean(GENERAL_KNOWLEDGE_KB[t]));
+  return Boolean(
+    matchedKbTopic &&
+      (classified.intent === "general_welfare_knowledge" ||
+        classified.intent === "department_inquiry" ||
+        classified.intent === "rejection_assistance")
+  );
+}
+
+const GENERIC_NOTICE_WORDS = new Set([
+  "scholarship", "fellowship", "scheme", "yojana", "prakalpa", "grant", "subsidy",
+  "pension", "loan", "housing", "insurance", "income", "certificate", "bank",
+  "account", "aadhaar", "aadhar", "student", "farmer", "women", "health",
+  "education", "employment", "welfare", "financial", "assistance", "support",
+  "application", "portal", "online", "government", "national", "central", "state",
+  "india", "indian", "rural", "urban", "minor", "family", "benefit", "development",
+  "hold", "pending", "rejected", "approved", "resubmit", "legible", "document",
+]);
+
+export function classifyOfficialLink(url?: string): {
+  url: string;
+  label: "official_portal" | "scheme_info_page" | "general_portal";
+} {
+  if (!url || !isOfficialGovUrl(url)) {
+    return { url: "https://www.myscheme.gov.in", label: "general_portal" };
+  }
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if ((host === "myscheme.gov.in" || host === "www.myscheme.gov.in")) {
+      if (parsed.pathname.includes("/schemes/")) {
+        return { url, label: "scheme_info_page" };
+      }
+      return { url, label: "general_portal" };
+    }
+    return { url, label: "official_portal" };
+  } catch {
+    return { url: "https://www.myscheme.gov.in", label: "general_portal" };
+  }
+}
+
+export interface SchemeIdentificationResult {
+  status: "confirmed" | "multiple_matches" | "unknown";
+  matchedScheme?: SchemeRecord;
+  possibleMatches: { slug: string; title: string; state_or_ministry: string }[];
+  identificationNote?: string;
+}
+
+function getSchemeAcronym(title: string): string {
+  const paren = title.match(/\(([A-Z][A-Z0-9-]{2,12})\)/);
+  if (paren) return paren[1].toLowerCase();
+  return "";
+}
+
+export function identifySchemeFromNotice(opts: {
+  noticeText: string;
+  explicitSlug?: string;
+  allSchemes: SchemeRecord[];
+  lang: Lang;
+}): SchemeIdentificationResult {
+  const { noticeText, explicitSlug, allSchemes, lang } = opts;
+
+  if (explicitSlug) {
+    const exact = allSchemes.find((s) => s.slug === explicitSlug && s.active);
+    if (exact) {
+      return { status: "confirmed", matchedScheme: exact, possibleMatches: [] };
+    }
+  }
+
+  const normalized = noticeText.toLowerCase().replace(/[^a-z0-9\s-]/g, " ").replace(/\s+/g, " ").trim();
+  const titleHits: SchemeRecord[] = [];
+  const slugHits: SchemeRecord[] = [];
+  const acronymHits: SchemeRecord[] = [];
+
+  for (const s of allSchemes) {
+    if (!s.active) continue;
+    const cleanTitle = (s.title.en || "").toLowerCase().replace(/\s*\([^)]*\)\s*/g, " ").replace(/[^a-z0-9\s-]/g, " ").replace(/\s+/g, " ").trim();
+    if (cleanTitle.length >= 12 && normalized.includes(cleanTitle)) {
+      titleHits.push(s);
+      continue;
+    }
+    const slugLower = s.slug.toLowerCase();
+    if (
+      slugLower.length >= 5 &&
+      !GENERIC_NOTICE_WORDS.has(slugLower) &&
+      slugLower.includes("-") &&
+      new RegExp(`\\b${slugLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(normalized)
+    ) {
+      slugHits.push(s);
+      continue;
+    }
+    const acr = getSchemeAcronym(s.title.en || "");
+    if (
+      acr.length >= 4 &&
+      !GENERIC_NOTICE_WORDS.has(acr) &&
+      new RegExp(`\\b${acr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(normalized)
+    ) {
+      acronymHits.push(s);
+    }
+  }
+
+  const candidates =
+    titleHits.length > 0
+      ? titleHits
+      : slugHits.length > 0
+        ? slugHits
+        : acronymHits;
+
+  if (candidates.length === 1) {
+    return { status: "confirmed", matchedScheme: candidates[0], possibleMatches: [] };
+  }
+
+  if (candidates.length > 1) {
+    const note =
+      lang === "hi"
+        ? "इस नोटिस के शब्दों से एक से अधिक योजनाएँ मेल खाती हैं। सटीक आधिकारिक लिंक के लिए नीचे सही योजना चुनें।"
+        : lang === "bn"
+          ? "এই নোটিশের শব্দের সাথে একাধিক প্রকল্প মিলেছে। সঠিক সরকারি লিঙ্কের জন্য নিচে সঠিক প্রকল্পটি নির্বাচন করুন।"
+          : "More than one scheme matched this notice. Please select the correct scheme below before using a specific portal link.";
+    return {
+      status: "multiple_matches",
+      possibleMatches: candidates.slice(0, 5).map((s) => ({
+        slug: s.slug,
+        title: applyLocalizedOverlay(s, lang).display_title,
+        state_or_ministry: s.state_or_ministry || s.ministry || "",
+      })),
+      identificationNote: note,
+    };
+  }
+
+  const unknownNote =
+    lang === "hi"
+      ? "हम इस नोटिस से किसी विशिष्ट योजना की पुष्टि नहीं कर सके। कृपया ऊपर योजना चुनें या आधिकारिक पोर्टल पर सत्यापन करें।"
+      : lang === "bn"
+        ? "এই নোটিশ থেকে কোনো নির্দিষ্ট প্রকল্প নিশ্চিত করা যায়নি। অনুগ্রহ করে উপরে প্রকল্প নির্বাচন করুন বা সরকারি পোর্টালে যাচাই করুন।"
+        : "We could not confirm which specific scheme this notice belongs to. Select the scheme above or verify on the official portal before submitting the appeal.";
+
+  return {
+    status: "unknown",
+    possibleMatches: [],
+    identificationNote: unknownNote,
+  };
+}
+
 export function diagnoseRejectionLocally(opts: {
   noticeText: string;
   schemeSlug?: string;
   lang: Lang;
   schemes: SchemeRecord[];
+  identification?: SchemeIdentificationResult;
 }): LocalDiagnosisResult {
-  const matchedScheme =
-    opts.schemes.find((s) => s.slug === opts.schemeSlug) || opts.schemes[0];
+  const idResult =
+    opts.identification ||
+    identifySchemeFromNotice({
+      noticeText: opts.noticeText,
+      explicitSlug: opts.schemeSlug,
+      allSchemes: opts.schemes,
+      lang: opts.lang,
+    });
+  const matchedScheme = idResult.status === "confirmed" ? idResult.matchedScheme : undefined;
   const pattern = REJECTION_PATTERNS.find((p) => p.regex.test(opts.noticeText));
   const locScheme = matchedScheme ? applyLocalizedOverlay(matchedScheme, opts.lang) : null;
-  const schemeName = locScheme?.display_title || (opts.lang === "hi" ? "सरकारी योजना" : opts.lang === "bn" ? "সরকারি প্রকল্প" : "the scheme");
-  const officialLink = isOfficialGovUrl(matchedScheme?.source_url)
-    ? matchedScheme!.source_url
-    : "https://www.myscheme.gov.in";
+  const schemeName =
+    locScheme?.display_title ||
+    (opts.lang === "hi"
+      ? "[योजना का नाम दर्ज करें]"
+      : opts.lang === "bn"
+        ? "[প্রকল্পের নাম লিখুন]"
+        : "[Enter Scheme Name]");
+  const linkInfo = matchedScheme
+    ? classifyOfficialLink(matchedScheme.source_url)
+    : { url: "https://www.myscheme.gov.in", label: "general_portal" as const };
   const excerpt = opts.noticeText.trim().slice(0, 280);
 
   if (pattern) {
@@ -1145,8 +1679,12 @@ export function diagnoseRejectionLocally(opts: {
       next_steps: t.steps,
       documents_to_prepare: t.docs,
       appeal_draft: appeal,
-      official_link: officialLink,
+      official_link: linkInfo.url,
+      official_link_label: linkInfo.label,
       matched_scheme_slug: matchedScheme?.slug,
+      scheme_identification_status: idResult.status,
+      possible_matches: idResult.possibleMatches.length > 0 ? idResult.possibleMatches : undefined,
+      identification_note: idResult.identificationNote,
     };
   }
 
@@ -1194,7 +1732,11 @@ export function diagnoseRejectionLocally(opts: {
     next_steps: fallback.steps,
     documents_to_prepare: fallback.docs,
     appeal_draft: fallback.appeal,
-    official_link: officialLink,
+    official_link: linkInfo.url,
+    official_link_label: linkInfo.label,
     matched_scheme_slug: matchedScheme?.slug,
+    scheme_identification_status: idResult.status,
+    possible_matches: idResult.possibleMatches.length > 0 ? idResult.possibleMatches : undefined,
+    identification_note: idResult.identificationNote,
   };
 }

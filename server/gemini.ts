@@ -167,6 +167,101 @@ export function setGeminiFailureReporter(
   failureReporter = fn;
 }
 
+const quotaCooldowns = new Map<string, { retryAt: number; message: string }>();
+
+function parseRetryCooldownMs(message: string): number {
+  const m = /retry\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i.exec(message);
+  if (m && (m[1] || m[2] || m[3])) {
+    const h = Number(m[1] || 0);
+    const min = Number(m[2] || 0);
+    const s = Number(m[3] || 0);
+    const totalMs = (h * 3600 + min * 60 + s) * 1000;
+    if (totalMs > 0) return Math.min(Math.max(totalMs, 60_000), 60 * 60_000);
+  }
+  return 10 * 60_000;
+}
+
+function cooldownKeyFor(model: string): string {
+  const apiKey = resolveActiveGeminiConfig().api_key || "";
+  const keyTag = apiKey ? `${apiKey.slice(-6)}:${apiKey.length}` : "nokey";
+  return `${model}:${keyTag}`;
+}
+
+export function isGeminiModelCoolingDown(model?: string): {
+  cooling: boolean;
+  retryAt?: number;
+  message?: string;
+} {
+  const targetModel = model || getActiveModel();
+  const key = cooldownKeyFor(targetModel);
+  const entry = quotaCooldowns.get(key);
+  if (!entry) return { cooling: false };
+  if (Date.now() >= entry.retryAt) {
+    quotaCooldowns.delete(key);
+    return { cooling: false };
+  }
+  return { cooling: true, retryAt: entry.retryAt, message: entry.message };
+}
+
+export class GeminiTimeoutError extends Error {
+  status = 504;
+  constructor(operation: string, timeoutMs: number, model: string) {
+    super(`Gemini request timed out after ${Math.round(timeoutMs / 1000)}s [${operation}] on ${model}.`);
+    this.name = "TimeoutError";
+  }
+}
+
+export async function withGeminiDeadline<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  operation: string,
+  model: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new GeminiTimeoutError(operation, timeoutMs, model)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const DEFAULT_INTERACTION_TIMEOUT_MS = 18_000;
+
+function wrapClientWithDeadline(client: GoogleGenAI, timeoutMs: number, operation: string, model: string): GoogleGenAI {
+  const rawCreate = client.interactions.create.bind(client.interactions);
+  const wrappedInteractions = new Proxy(client.interactions, {
+    get(target, prop, receiver) {
+      if (prop === "create") {
+        return (...args: Parameters<typeof rawCreate>) => {
+          const cooling = isGeminiModelCoolingDown(model);
+          if (cooling.cooling) {
+            const err = new Error(cooling.message || `Gemini HTTP 429 cooldown active for ${model}.`) as Error & { status?: number };
+            err.status = 429;
+            err.name = "RateLimitError";
+            return Promise.reject(err);
+          }
+          const callPromise = rawCreate(...args);
+          // Prevent unhandled rejection if deadline wins before the underlying SDK call settles
+          callPromise.catch(() => {});
+          return withGeminiDeadline(callPromise, timeoutMs, operation, model);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop === "interactions") return wrappedInteractions;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
 function reportGeminiFailure(
   operation: string,
   err: unknown,
@@ -175,7 +270,16 @@ function reportGeminiFailure(
 ): GeminiApiError {
   if (err instanceof GeminiApiError) return err;
   const parsed = parseGeminiError(err, { model, operation });
-  console.error(`[Gemini API Error] ${parsed.displayMessage}`);
+  if (parsed.httpStatus === 429) {
+    const waitMs = parseRetryCooldownMs(parsed.rawMessage || parsed.displayMessage);
+    quotaCooldowns.set(cooldownKeyFor(model), {
+      retryAt: Date.now() + waitMs,
+      message: parsed.displayMessage,
+    });
+    console.warn(`[Gemini Quota Cooldown] ${parsed.displayMessage}`);
+  } else {
+    console.error(`[Gemini API Error] ${parsed.displayMessage}`);
+  }
   try {
     failureReporter?.({ operation, model, integrationId, parsed });
   } catch {
@@ -243,33 +347,36 @@ function getActiveModel(): string {
   return m && allowed.has(m) ? m : DEFAULT_MODEL;
 }
 
-function getClient(overrideKey?: string): GoogleGenAI | null {
+function getClient(overrideKey?: string, timeoutMs = DEFAULT_INTERACTION_TIMEOUT_MS, operation = "gemini_call"): GoogleGenAI | null {
   const cfg = resolveActiveGeminiConfig();
   if (!overrideKey && !cfg.enabled) return null;
   const apiKey = (overrideKey ?? cfg.api_key)?.trim();
   if (!apiKey) return null;
-  return new GoogleGenAI({
+  const model = getActiveModel();
+  const base = new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
+  return wrapClientWithDeadline(base, timeoutMs, operation, model);
 }
 
 // Audio transcription and TTS require v1beta
 let cachedAudioKey = "";
 let cachedAudioAi: GoogleGenAI | null = null;
-function getAudioClient(): GoogleGenAI | null {
+function getAudioClient(timeoutMs = 25_000, operation = "gemini_audio"): GoogleGenAI | null {
   const cfg = resolveActiveGeminiConfig();
   if (!cfg.enabled) return null;
   const apiKey = cfg.api_key?.trim();
   if (!apiKey) return null;
-  if (cachedAudioAi && cachedAudioKey === apiKey) return cachedAudioAi;
-  cachedAudioKey = apiKey;
-  cachedAudioAi = new GoogleGenAI({
-    apiKey,
-    apiVersion: "v1beta",
-    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-  });
-  return cachedAudioAi;
+  if (!cachedAudioAi || cachedAudioKey !== apiKey) {
+    cachedAudioKey = apiKey;
+    cachedAudioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
+  }
+  return wrapClientWithDeadline(cachedAudioAi, timeoutMs, operation, operation.includes("tts") ? TTS_MODEL : TRANSCRIBE_MODEL);
 }
 
 export async function testGeminiConnection(opts?: {
@@ -304,10 +411,11 @@ export async function testGeminiConnection(opts?: {
   }
   const started = Date.now();
   try {
-    const client = new GoogleGenAI({
+    const rawClient = new GoogleGenAI({
       apiKey: keyToUse,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
     });
+    const client = wrapClientWithDeadline(rawClient, 12_000, "test_connection", model);
     const res = await client.interactions.create({
       model,
       input: "Reply with the single word: OK",
@@ -462,7 +570,7 @@ export async function generateSchemeChat(opts: {
     });
   }
 
-  const client = getClient();
+  const client = getClient(undefined, 12_000, "chat");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
@@ -475,11 +583,11 @@ export async function generateSchemeChat(opts: {
         typeof h.content === "string" &&
         h.content.trim().length > 0
     )
-    .slice(-8)
+    .slice(-6)
     .map((h) => ({
       role: h.role,
-      content: h.content.trim().slice(0, 1200),
-      cited_slugs: Array.isArray(h.cited_slugs) ? h.cited_slugs.slice(0, 8) : undefined,
+      content: h.content.trim().slice(0, 700),
+      cited_slugs: Array.isArray(h.cited_slugs) ? h.cited_slugs.slice(0, 6) : undefined,
     }));
 
   const classified =
@@ -491,7 +599,7 @@ export async function generateSchemeChat(opts: {
       lang: opts.lang,
     });
 
-  const topSchemes = opts.schemes.filter((s) => s.active).slice(0, classified.isComparison ? 6 : 5);
+  const topSchemes = opts.schemes.filter((s) => s.active).slice(0, classified.isComparison ? 4 : 4);
   const facts = extractFactsFromMessage(cleanQuestion, cleanHistory, opts.profile);
   const { verdicts, excludedSlugs } = classifySchemesForTurn(topSchemes, facts, opts.lang, classified.intent);
 
@@ -516,17 +624,17 @@ export async function generateSchemeChat(opts: {
       state_or_ministry: loc.display_ministry || s.state_or_ministry || s.ministry,
       category: s.category,
       eligibility_groups: s.eligibility_groups || [],
-      summary: (loc.display_summary || s.summary.en || "").slice(0, 200),
-      benefit: (loc.benefits_full || loc.display_benefit || s.benefit.en || "").slice(0, 450),
+      summary: (loc.display_summary || s.summary.en || "").slice(0, 160),
+      benefit: (loc.benefits_full || loc.display_benefit || s.benefit.en || "").slice(0, 320),
       benefit_amount: loc.display_benefit_amount || s.benefit_amount || "",
-      eligibility: (loc.eligibility_full || loc.display_eligibility_summary || s.eligibility_summary || "").slice(0, 500),
-      exclusions: (loc.exclusions_full || s.exclusions_full || "").slice(0, 200),
-      documents_required: (loc.documents_full || s.documents_required.filter((d) => d !== "other").join(", ")).slice(0, 300),
-      how_to_apply: (loc.how_to_apply_full || loc.application_steps.join(" ")).slice(0, 400),
+      eligibility: (loc.eligibility_full || loc.display_eligibility_summary || s.eligibility_summary || "").slice(0, 380),
+      exclusions: (loc.exclusions_full || s.exclusions_full || "").slice(0, 260),
+      documents_required: (loc.documents_full || s.documents_required.filter((d) => d !== "other").join(", ")).slice(0, 240),
+      how_to_apply: (loc.how_to_apply_full || loc.application_steps.join(" ")).slice(0, 280),
       application_steps: (loc.application_steps || []).slice(0, 4),
-      important_instructions: (loc.display_important_instructions || "").slice(0, 220),
+      important_instructions: (loc.display_important_instructions || "").slice(0, 200),
       deadline_info: extractDeadlineInfo(s, opts.lang) || "",
-      faqs: (loc.faqs || s.faqs || []).slice(0, 2),
+      faqs: (loc.faqs || s.faqs || []).slice(0, 1),
       source_name: extractSourceName(safeSourceUrl || safeApplyUrl, s.state_or_ministry || s.ministry),
       source_url: safeSourceUrl,
       apply_url: safeApplyUrl,
@@ -548,8 +656,8 @@ export async function generateSchemeChat(opts: {
       return { k, score };
     })
     .sort((a, b) => b.score - a.score)
-    .slice(0, 10)
-    .map((x) => `- ${x.k.topic}: ${(x.k.content || "").slice(0, 500)}`)
+    .slice(0, 5)
+    .map((x) => `- ${x.k.topic}: ${(x.k.content || "").slice(0, 320)}`)
     .join("\n");
 
   const recentHistory = cleanHistory
@@ -845,7 +953,11 @@ export interface DiagnosisResult {
   documents_to_prepare: string[];
   appeal_draft: string;
   official_link: string;
+  official_link_label?: "official_portal" | "scheme_info_page" | "general_portal";
   matched_scheme_slug?: string;
+  scheme_identification_status?: "confirmed" | "multiple_matches" | "unknown";
+  possible_matches?: { slug: string; title: string; state_or_ministry: string }[];
+  identification_note?: string;
 }
 
 export async function diagnoseRejectionWithGemini(opts: {
@@ -864,14 +976,17 @@ export async function diagnoseRejectionWithGemini(opts: {
     });
   }
 
-  const client = getClient();
+  const client = getClient(undefined, 10_000, "diagnose_rejection");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
 
-  const matched = opts.schemes.find((s) => s.slug === opts.schemeSlug);
+  const matched = opts.schemeSlug
+    ? opts.schemes.find((s) => s.slug === opts.schemeSlug)
+    : undefined;
   const catalogContext = matched
     ? JSON.stringify({
+        confirmed_scheme: true,
         slug: matched.slug,
         title: matched.title.en,
         state_or_ministry: matched.state_or_ministry || matched.ministry,
@@ -880,14 +995,10 @@ export async function diagnoseRejectionWithGemini(opts: {
         eligibility_summary: (matched.eligibility_full || matched.eligibility_summary).slice(0, 800),
         exclusions: (matched.exclusions_full || "").slice(0, 400),
       })
-    : JSON.stringify(
-        opts.schemes.slice(0, 5).map((s) => ({
-          slug: s.slug,
-          title: s.title.en,
-          state_or_ministry: s.state_or_ministry || s.ministry,
-          source_url: s.source_url,
-        }))
-      );
+    : JSON.stringify({
+        confirmed_scheme: false,
+        note: "The exact government scheme could NOT be confirmed from the notice. Do NOT guess or invent any scheme name, ministry, or portal URL. Use a placeholder like [Enter Scheme Name] in the appeal draft and set official_link to https://www.myscheme.gov.in.",
+      });
 
   const model = getActiveModel();
   let interaction;
@@ -895,8 +1006,8 @@ export async function diagnoseRejectionWithGemini(opts: {
     interaction = await client.interactions.create({
       model,
       system_instruction: `You are a civic caseworker assistant helping a citizen understand a government scheme rejection notice or hold message.
-Write EVERY text field ("probable_issue", "plain_explanation", every item in "next_steps", every item in "documents_to_prepare", and the entire "appeal_draft") STRICTLY in ${langName(opts.lang)}. Keep only official URLs, scheme abbreviations (e.g., PM-KISAN, e-KYC, DBT, Aadhaar), and numeric reference IDs unchanged.
-Do not invent helpline numbers or fake portal URLs. Use only official source_url values from the provided scheme context.
+Write EVERY text field ("probable_issue", "plain_explanation", every item in "next_steps", every item in "documents_to_prepare", and the entire "appeal_draft") STRICTLY in ${langName(opts.lang)}. Keep only official URLs, scheme abbreviations (e.g., e-KYC, DBT, Aadhaar), and numeric reference IDs unchanged.
+Do NOT guess a scheme name if confirmed_scheme is false. Do NOT invent helpline numbers or fake portal URLs.
 Draft a respectful, concise appeal/grievance letter using bracketed placeholders translated into ${langName(opts.lang)} so the citizen can submit it on the official portal or at a local office.`,
       input: `SCHEME CONTEXT:\n${catalogContext}\n\nREJECTION NOTICE TEXT:\n${cleanNotice.slice(0, 5000)}`,
       store: false,
@@ -941,11 +1052,20 @@ Draft a respectful, concise appeal/grievance letter using bracketed placeholders
   } catch (err) {
     throw reportGeminiFailure("rejection_diagnose_parse", err, model);
   }
-  const fallbackLink = matched?.source_url || "https://pmkisan.gov.in";
+  // Never trust AI-generated URLs or guessed scheme slugs; enforce deterministic backend values
+  const groundedLink =
+    matched?.source_url && /^https?:\/\//i.test(matched.source_url)
+      ? matched.source_url
+      : "https://www.myscheme.gov.in";
   return {
-    ...parsed,
-    official_link: parsed.official_link?.startsWith("http") ? parsed.official_link : fallbackLink,
-    matched_scheme_slug: parsed.matched_scheme_slug || matched?.slug,
+    probable_issue: parsed.probable_issue,
+    severity: parsed.severity,
+    plain_explanation: parsed.plain_explanation,
+    next_steps: Array.isArray(parsed.next_steps) ? parsed.next_steps : [],
+    documents_to_prepare: Array.isArray(parsed.documents_to_prepare) ? parsed.documents_to_prepare : [],
+    appeal_draft: parsed.appeal_draft,
+    official_link: groundedLink,
+    matched_scheme_slug: matched?.slug,
   };
 }
 
@@ -975,7 +1095,7 @@ export async function extractDocumentTextWithGemini(opts: {
     });
   }
 
-  const client = getClient();
+  const client = getClient(undefined, 35_000, "extract_document_text");
   if (!client) {
     return {
       extracted_text: "File stored securely in your encrypted vault. Configure GEMINI_API_KEY to enable automatic text extraction.",
@@ -1212,7 +1332,7 @@ export async function translateSchemeDetailsWithGemini(opts: {
     };
   }
 
-  const client = getClient();
+  const client = getClient(undefined, 15_000, "translate_scheme");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
@@ -1323,7 +1443,7 @@ export async function translateSchemeCardsBatchWithGemini(opts: {
   schemes: SchemeRecord[];
   lang: "hi" | "bn";
 }): Promise<Record<string, StoredSchemeCardTranslation>> {
-  const client = getClient();
+  const client = getClient(undefined, 12_000, "translate_card_batch");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
@@ -1431,7 +1551,7 @@ export async function translatePlainTextWithGemini(opts: {
 }): Promise<string> {
   const clean = String(opts.text || "").trim();
   if (!clean) return "";
-  const client = getClient();
+  const client = getClient(undefined, 10_000, "translate_text");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
@@ -1494,7 +1614,7 @@ export async function answerDocumentQuestionWithGemini(opts: {
       displayMessage: "Please ask a question about the scheme documents.",
     });
   }
-  const client = getClient();
+  const client = getClient(undefined, 14_000, "document_qa");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
@@ -1642,7 +1762,7 @@ export async function analyzeSchemeComparisonWithGemini(opts: {
       displayMessage: "Please select at least 2 schemes to analyze.",
     });
   }
-  const client = getClient();
+  const client = getClient(undefined, 18_000, "comparator_analysis");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
@@ -1805,7 +1925,7 @@ export async function answerComparisonQuestionWithGemini(opts: {
       displayMessage: "Select at least 2 schemes and enter a valid question.",
     });
   }
-  const client = getClient();
+  const client = getClient(undefined, 15_000, "comparator_qa");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
@@ -1897,7 +2017,7 @@ export async function generateVoiceExplanationScriptWithGemini(opts: {
   if (!Array.isArray(opts.sectionsDigest) || opts.sectionsDigest.length === 0) {
     return [];
   }
-  const client = getClient();
+  const client = getClient(undefined, 15_000, "comparator_voice");
   if (!client) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }

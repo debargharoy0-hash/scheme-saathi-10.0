@@ -45,7 +45,7 @@ import type {
   User,
 } from "../types";
 import { exportComparisonToPdf } from "../utils/comparatorPdf";
-import { isSafeExternalHref } from "../utils/urls";
+import { getSchemeLinkLabel, isSafeExternalHref } from "../utils/urls";
 import { CompareAiQaDrawer } from "./comparator/CompareAiQaDrawer";
 import { CompareSelectorPanel } from "./comparator/CompareSelectorPanel";
 import { CompatibilityCheckerPanel } from "./comparator/CompatibilityCheckerPanel";
@@ -338,17 +338,32 @@ export function SmartComparatorView({
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<string>("");
 
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({
-    A: true,
-    B: true,
-    C: true,
-    D: true,
-    E: true,
-    F: true,
-    G: true,
-    H: true,
-    I: true,
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
+    const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
+    return {
+      A: !isMobile,
+      B: !isMobile,
+      C: !isMobile,
+      D: !isMobile,
+      E: !isMobile,
+      F: !isMobile,
+      G: !isMobile,
+      H: !isMobile,
+      I: true,
+    };
   });
+
+  const allSectionsExpanded = ["A", "B", "C", "D", "E", "F", "G", "H", "I"].every((k) => expanded[k]);
+  const toggleAllSections = () => {
+    const nextVal = !allSectionsExpanded;
+    setExpanded({ A: nextVal, B: nextVal, C: nextVal, D: nextVal, E: nextVal, F: nextVal, G: nextVal, H: nextVal, I: nextVal });
+  };
+  const jumpToSection = (id: string) => {
+    setExpanded((prev) => ({ ...prev, [id]: true }));
+    window.requestAnimationFrame(() => {
+      document.getElementById(`compare-section-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1142,10 +1157,49 @@ export function SmartComparatorView({
             )}
           </div>
 
+          {/* Compact accessible section jump bar (especially helpful on mobile) */}
+          <nav
+            aria-label={lang === "hi" ? "तुलना अनुभाग" : lang === "bn" ? "তুলনার বিভাগ" : "Comparison sections"}
+            className="no-print -mx-1 flex items-center gap-1.5 overflow-x-auto px-1 pb-1"
+          >
+            {(
+              [
+                { id: "I", en: "Key Diffs", hi: "मुख्य अंतर", bn: "মূল পার্থক্য" },
+                { id: "C", en: "Benefits", hi: "लाभ", bn: "সুবিধা" },
+                { id: "D", en: "Eligibility", hi: "पात्रता", bn: "যোগ্যতা" },
+                { id: "E", en: "Documents", hi: "दस्तावेज़", bn: "নথি" },
+                { id: "F", en: "Apply", hi: "आवेदन", bn: "আবেদন" },
+                { id: "H", en: "Rules", hi: "शर्तें", bn: "শর্ত" },
+              ] as const
+            ).map((sec) => (
+              <button
+                key={sec.id}
+                type="button"
+                onClick={() => jumpToSection(sec.id)}
+                className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  expanded[sec.id]
+                    ? "border-[#2563EB]/40 bg-[#2563EB]/10 text-[#2563EB] dark:text-blue-300"
+                    : "border-hairline bg-surface text-ink-secondary hover:border-[#2563EB]/40 hover:text-ink"
+                }`}
+              >
+                {lang === "hi" ? sec.hi : lang === "bn" ? sec.bn : sec.en}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={toggleAllSections}
+              className="ml-auto min-h-[40px] shrink-0 whitespace-nowrap rounded-lg border border-hairline bg-surface-muted px-3 py-1.5 text-xs font-semibold text-ink hover:border-hairline-strong cursor-pointer"
+            >
+              {allSectionsExpanded
+                ? lang === "hi" ? "सभी समेटें" : lang === "bn" ? "সব সংকুচিত করুন" : "Collapse all"
+                : lang === "hi" ? "सभी खोलें" : lang === "bn" ? "সব দেখুন" : "Expand all"}
+            </button>
+          </nav>
+
           {/* Quick Summary Side-by-Side Table */}
-          <section className="rounded-2xl border border-hairline bg-surface p-5 shadow-xs">
-            <h2 className="mb-4 font-display text-lg font-bold text-[#102A43] dark:text-white">
-              Quick Summary
+          <section className="rounded-2xl border border-hairline bg-surface p-3.5 shadow-xs sm:p-5">
+            <h2 className="mb-3 font-display text-lg font-bold text-[#102A43] dark:text-white sm:mb-4">
+              {lang === "hi" ? "त्वरित सारांश" : lang === "bn" ? "দ্রুত সারসংক্ষেপ" : "Quick Summary"}
             </h2>
             <div className={`grid gap-4 ${gridColsClass}`}>
               {comparison.columns.map((col, idx) => {
@@ -1224,7 +1278,7 @@ export function SmartComparatorView({
                         className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#2563EB] px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
                       >
                         <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        Checklist
+                        {lang === "hi" ? "चेकलिस्ट" : lang === "bn" ? "চেকলিস্ট" : "Checklist"}
                       </button>
                       {isSafeExternalHref(col.apply_url || col.source_url) && (
                         <a
@@ -1233,7 +1287,7 @@ export function SmartComparatorView({
                           rel="noopener noreferrer"
                           className="inline-flex items-center justify-center gap-1 rounded-xl border border-hairline bg-surface px-3 py-2 text-xs font-semibold text-ink hover:border-[#2563EB]/40"
                         >
-                          Official
+                          {getSchemeLinkLabel(col.apply_url || col.source_url, lang)}
                           <ExternalLink className="h-3 w-3" aria-hidden="true" />
                         </a>
                       )}
@@ -1270,7 +1324,7 @@ export function SmartComparatorView({
           {/* Section A: Basic Information */}
           <CollapsibleSection
             id="A"
-            title="A. Basic Information"
+            title={lang === "hi" ? "A. बुनियादी जानकारी" : lang === "bn" ? "A. মৌলিক তথ্য" : "A. Basic Information"}
             open={expanded.A}
             onToggle={() => toggleSection("A")}
           >
@@ -1299,7 +1353,7 @@ export function SmartComparatorView({
           {/* Section B: Main Purpose & Core Motive */}
           <CollapsibleSection
             id="B"
-            title="B. Main Purpose & Core Motive"
+            title={lang === "hi" ? "B. मुख्य उद्देश्य" : lang === "bn" ? "B. মূল উদ্দেশ্য" : "B. Main Purpose & Core Motive"}
             open={expanded.B}
             onToggle={() => toggleSection("B")}
           >
@@ -1319,7 +1373,7 @@ export function SmartComparatorView({
           {/* Section C: Benefits Comparison */}
           <CollapsibleSection
             id="C"
-            title="C. Benefits Comparison"
+            title={lang === "hi" ? "C. लाभ तुलना" : lang === "bn" ? "C. সুবিধার তুলনা" : "C. Benefits Comparison"}
             open={expanded.C}
             onToggle={() => toggleSection("C")}
           >
@@ -1356,7 +1410,7 @@ export function SmartComparatorView({
           {/* Section D: Eligibility Comparison Matrix */}
           <CollapsibleSection
             id="D"
-            title="D. Eligibility Comparison"
+            title={lang === "hi" ? "D. पात्रता तुलना" : lang === "bn" ? "D. যোগ্যতার তুলনা" : "D. Eligibility Comparison"}
             open={expanded.D}
             onToggle={() => toggleSection("D")}
           >
@@ -1422,7 +1476,7 @@ export function SmartComparatorView({
           {/* Section E: Required Documents Comparison */}
           <CollapsibleSection
             id="E"
-            title="E. Required Documents Comparison"
+            title={lang === "hi" ? "E. आवश्यक दस्तावेज़ों की तुलना" : lang === "bn" ? "E. প্রয়োজনীয় নথির তুলনা" : "E. Required Documents Comparison"}
             open={expanded.E}
             onToggle={() => toggleSection("E")}
           >
@@ -1531,7 +1585,7 @@ export function SmartComparatorView({
           {/* Section F: Application Process */}
           <CollapsibleSection
             id="F"
-            title="F. Application Process"
+            title={lang === "hi" ? "F. आवेदन प्रक्रिया" : lang === "bn" ? "F. আবেদন প্রক্রিয়া" : "F. Application Process"}
             open={expanded.F}
             onToggle={() => toggleSection("F")}
           >
@@ -1561,7 +1615,7 @@ export function SmartComparatorView({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 font-semibold text-[#2563EB] hover:underline dark:text-blue-300"
                     >
-                      Open Official Application Portal
+                      {getSchemeLinkLabel(col.apply_url || col.source_url, lang)}
                       <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                     </a>
                   )}
@@ -1573,7 +1627,7 @@ export function SmartComparatorView({
           {/* Section G: Application Deadlines & Availability */}
           <CollapsibleSection
             id="G"
-            title="G. Application Deadline & Frequency"
+            title={lang === "hi" ? "G. आवेदन समय-सीमा और आवृत्ति" : lang === "bn" ? "G. আবেদনের সময়সীমা ও পর্যায়" : "G. Application Deadline & Frequency"}
             open={expanded.G}
             onToggle={() => toggleSection("G")}
           >
@@ -1599,7 +1653,7 @@ export function SmartComparatorView({
           {/* Section H: Financial & Important Conditions */}
           <CollapsibleSection
             id="H"
-            title="H. Financial & Important Conditions"
+            title={lang === "hi" ? "H. वित्तीय और महत्वपूर्ण शर्तें" : lang === "bn" ? "H. আর্থিক ও গুরুত্বপূর্ণ শর্ত" : "H. Financial & Important Conditions"}
             open={expanded.H}
             onToggle={() => toggleSection("H")}
           >
@@ -1924,13 +1978,14 @@ function CollapsibleSection({
   return (
     <section
       id={`compare-section-${id}`}
-      className={`overflow-hidden rounded-2xl border border-hairline bg-surface shadow-xs ${accent || ""}`}
+      className={`scroll-mt-24 overflow-hidden rounded-2xl border border-hairline bg-surface shadow-xs ${accent || ""}`}
     >
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={open}
-        className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left hover:bg-surface-muted/50 cursor-pointer"
+        aria-controls={`compare-panel-${id}`}
+        className="flex min-h-[48px] w-full items-center justify-between gap-3 px-4 py-3.5 text-left hover:bg-surface-muted/50 cursor-pointer sm:px-5 sm:py-4"
       >
         <h2 className="font-display text-base font-bold text-[#102A43] dark:text-white">
           {title}
@@ -1941,7 +1996,11 @@ function CollapsibleSection({
           <ChevronDown className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden="true" />
         )}
       </button>
-      {open && <div className="border-t border-hairline p-5">{children}</div>}
+      {open && (
+        <div id={`compare-panel-${id}`} className="border-t border-hairline p-3.5 sm:p-5">
+          {children}
+        </div>
+      )}
     </section>
   );
 }

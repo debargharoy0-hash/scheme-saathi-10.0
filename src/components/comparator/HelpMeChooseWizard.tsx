@@ -28,6 +28,7 @@ import {
   Users,
   Wallet,
 } from "lucide-react";
+import { getSchemeLinkLabel } from "../../utils/urls";
 import { useMemo, useState } from "react";
 import { apiFetch } from "../../api";
 import { INDIAN_DISTRICTS_BY_STATE, INDIAN_STATES_AND_UTS } from "../../data/indianDistricts";
@@ -653,7 +654,7 @@ export function HelpMeChooseWizard({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 rounded-xl border border-hairline bg-surface-muted px-3 py-2.5 text-xs font-semibold text-ink hover:border-[#2563EB]/40"
                     >
-                      {tx.officialLabel}
+                      {getSchemeLinkLabel(rec.source_url || rec.apply_url, lang)}
                       <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                     </a>
                   )}

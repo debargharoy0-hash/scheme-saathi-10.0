@@ -31,6 +31,7 @@ import { useEffect, useState } from "react";
 import { apiFetch, getAuthHeaders } from "../api";
 import { useSchemeCardTranslations } from "../hooks/useSchemeCardTranslations";
 import { formatNumber, t, tDocType } from "../i18n";
+import { safeHttpUrl } from "../utils/urls";
 import type {
   DiagnosisResult,
   DocumentType,
@@ -344,16 +345,16 @@ export function VaultView({ user, lang, schemes, onRequireAuth }: VaultViewProps
     }
   };
 
-  const runDiagnosis = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runDiagnosisWithSlug = async (slugOverride?: string) => {
     if (!rejText.trim()) return;
     setDiagnosing(true);
     setDiagError("");
     setDiagnosis(null);
+    const chosen = slugOverride !== undefined ? slugOverride : rejScheme;
     try {
       const res = await apiFetch<{ diagnosis: DiagnosisResult }>("/api/rejection/diagnose", {
         method: "POST",
-        body: JSON.stringify({ text: rejText, scheme_slug: rejScheme || undefined, lang }),
+        body: JSON.stringify({ text: rejText, scheme_slug: chosen || undefined, lang }),
       });
       setDiagnosis(res.diagnosis);
     } catch (err) {
@@ -361,6 +362,11 @@ export function VaultView({ user, lang, schemes, onRequireAuth }: VaultViewProps
     } finally {
       setDiagnosing(false);
     }
+  };
+
+  const runDiagnosis = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runDiagnosisWithSlug();
   };
 
   const copyAppeal = () => {
@@ -924,6 +930,40 @@ export function VaultView({ user, lang, schemes, onRequireAuth }: VaultViewProps
                     </p>
                   </div>
 
+                  {(diagnosis.scheme_identification_status === "unknown" ||
+                    diagnosis.scheme_identification_status === "multiple_matches") && (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                      <p className="font-semibold">
+                        {diagnosis.scheme_identification_status === "multiple_matches"
+                          ? t(lang, "rejection.id_multiple_title")
+                          : t(lang, "rejection.id_unknown_title")}
+                      </p>
+                      <p>
+                        {diagnosis.identification_note ||
+                          (diagnosis.scheme_identification_status === "multiple_matches"
+                            ? t(lang, "rejection.id_multiple_note")
+                            : t(lang, "rejection.id_unknown_note"))}
+                      </p>
+                      {diagnosis.possible_matches && diagnosis.possible_matches.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {diagnosis.possible_matches.map((pm) => (
+                            <button
+                              key={pm.slug}
+                              type="button"
+                              onClick={() => {
+                                setRejScheme(pm.slug);
+                                void runDiagnosisWithSlug(pm.slug);
+                              }}
+                              className="rounded-md border border-amber-600/35 bg-white/80 dark:bg-black/20 px-2.5 py-1 text-[11px] font-semibold text-ink hover:border-accent hover:text-accent cursor-pointer"
+                            >
+                              {pm.title}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div>
                     <h4 className="font-display text-sm font-semibold text-ink">
                       {t(lang, "rejection.next_steps")}
@@ -970,15 +1010,25 @@ export function VaultView({ user, lang, schemes, onRequireAuth }: VaultViewProps
                     </pre>
                   </div>
 
-                  <a
-                    href={diagnosis.official_link}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent hover:underline"
-                  >
-                    {t(lang, "rejection.open_portal", { url: diagnosis.official_link })}
-                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                  </a>
+                  {(() => {
+                    const safeOfficialUrl = safeHttpUrl(diagnosis.official_link);
+                    if (!safeOfficialUrl) return null;
+                    return (
+                      <a
+                        href={safeOfficialUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent hover:underline"
+                      >
+                        {diagnosis.official_link_label === "scheme_info_page"
+                          ? t(lang, "rejection.open_info_page", { url: safeOfficialUrl })
+                          : diagnosis.official_link_label === "general_portal"
+                            ? t(lang, "rejection.open_general_portal", { url: safeOfficialUrl })
+                            : t(lang, "rejection.open_portal", { url: safeOfficialUrl })}
+                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                      </a>
+                    );
+                  })()}
                 </div>
               )}
             </div>

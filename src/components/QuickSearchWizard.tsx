@@ -70,6 +70,7 @@ export function QuickSearchWizard({
   const [results, setResults] = useState<Scheme[] | null>(null);
   const [resultsLang, setResultsLang] = useState<Lang | null>(null);
   const [counts, setCounts] = useState<{ eligible: number; needs_info: number; ineligible: number } | null>(null);
+  const [isBlankProfile, setIsBlankProfile] = useState(false);
   const { getLocalizedScheme } = useSchemeCardTranslations(results || [], lang);
 
   const districtOptions = DISTRICTS_BY_STATE[stateName] || [];
@@ -80,6 +81,7 @@ export function QuickSearchWizard({
     const profile: CitizenProfile = {
       age: age !== "" ? Number(age) : undefined,
       state: stateName || undefined,
+      district: district || undefined,
       occupation: occupation || undefined,
       residence: residence || undefined,
       gender: gender || undefined,
@@ -90,6 +92,7 @@ export function QuickSearchWizard({
       const res = await apiFetch<{
         results: Scheme[];
         counts: { eligible: number; needs_info: number; ineligible: number };
+        is_blank_profile?: boolean;
       }>("/api/quick-search", {
         method: "POST",
         body: JSON.stringify({ profile, lang: targetLang }),
@@ -97,6 +100,7 @@ export function QuickSearchWizard({
       setResults(res.results || []);
       setResultsLang(targetLang);
       setCounts(res.counts);
+      setIsBlankProfile(Boolean(res.is_blank_profile));
     } catch (err) {
       setError(err instanceof Error ? err.message : t(targetLang, "quick.error"));
     } finally {
@@ -115,6 +119,7 @@ export function QuickSearchWizard({
     setResults(null);
     setResultsLang(null);
     setCounts(null);
+    setIsBlankProfile(false);
     setError("");
   };
 
@@ -429,6 +434,13 @@ export function QuickSearchWizard({
             </div>
           </div>
 
+          {isBlankProfile && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+              <p className="font-semibold">{t(lang, "quick.blank_profile_title")}</p>
+              <p className="mt-0.5">{t(lang, "quick.blank_profile_message")}</p>
+            </div>
+          )}
+
           <div className="divide-y divide-hairline">
             {results.map((raw) => {
               const s = getLocalizedScheme(raw);
@@ -468,7 +480,15 @@ export function QuickSearchWizard({
                             : "text-danger"
                       }`}
                     >
-                      {st === "eligible" ? t(lang, "common.eligible") : st === "needs_info" ? t(lang, "common.needs_info") : t(lang, "common.ineligible")}
+                      {st === "eligible"
+                        ? t(lang, "quick.match_potential")
+                        : s.eligibility?.match_label === "official_verification_required"
+                          ? t(lang, "quick.match_official_verify")
+                          : s.eligibility?.match_label === "potential_match"
+                            ? t(lang, "quick.match_potential")
+                            : st === "needs_info"
+                              ? t(lang, "quick.match_more_info")
+                              : t(lang, "quick.match_not_met")}
                     </span>
                     <button
                       type="button"

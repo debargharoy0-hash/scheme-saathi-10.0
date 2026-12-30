@@ -29,7 +29,7 @@ import {
 } from "../audio";
 import { formatNumber, langLabel, speechLangCode, t } from "../i18n";
 import { SyncedHighlightText } from "./SyncedHighlightText";
-import { getSafeHostname as getHostname, safeHttpUrl } from "../utils/urls";
+import { formatVerifiedDate, getSafeHostname as getHostname, safeHttpUrl } from "../utils/urls";
 import type {
   ChatTurn,
   CitizenProfile,
@@ -74,6 +74,8 @@ export function ChatView({
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const chatSeqRef = useRef<number>(0);
 
   useEffect(() => {
     fetch("/api/health")
@@ -121,6 +123,7 @@ export function ChatView({
 
   useEffect(() => {
     return () => {
+      chatAbortRef.current?.abort();
       stopSpeaking();
       mediaRecorderRef.current?.stop();
       recognitionRef.current?.stop();
@@ -433,11 +436,23 @@ export function ChatView({
     }
   };
 
+  const cancelPendingRequest = () => {
+    chatSeqRef.current += 1;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setLoading(false);
+  };
+
   const sendMessage = async (textOverride?: string) => {
     const question = (textOverride ?? input).trim();
     if (!question || loading) return;
     setInput("");
     setError("");
+
+    const seq = ++chatSeqRef.current;
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
 
     const userTurn: ChatTurn = {
       id: `local-u-${Date.now()}`,
@@ -459,22 +474,25 @@ export function ChatView({
         profile_used?: boolean;
       }>("/api/chat", {
         method: "POST",
+        signal: controller.signal,
         body: JSON.stringify({
           message: question,
           lang,
           use_profile: user ? useProfileContext : false,
           history: messages
-            .slice(-8)
+            .slice(-6)
             .filter((m) => m.content.trim().length > 0)
             .map((m) => ({
               role: m.role,
               content: m.content,
               ...(m.role === "assistant" && m.cited_slugs?.length
-                ? { cited_slugs: m.cited_slugs.slice(0, 12) }
+                ? { cited_slugs: m.cited_slugs.slice(0, 8) }
                 : {}),
             })),
         }),
       });
+
+      if (seq !== chatSeqRef.current) return;
 
       const assistantLang = res.lang || lang;
       const assistantTurn: ChatTurn = {
@@ -492,9 +510,14 @@ export function ChatView({
         speakMessage(assistantTurn.id, buildSpokenText(assistantTurn), assistantLang);
       }
     } catch (err) {
+      if (seq !== chatSeqRef.current) return;
+      setInput((cur) => (cur.trim() ? cur : question));
       setError(err instanceof Error ? err.message : t(lang, "chat.assistant_error"));
     } finally {
-      setLoading(false);
+      if (seq === chatSeqRef.current) {
+        chatAbortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -1238,7 +1261,12 @@ export function ChatView({
                             >
                               {ref.title}
                             </button>
-                            <span className="ml-1 font-mono-num">({getHostname(ref.source_url) || "gov.in"}, {ref.last_verified_date})</span>
+                            {(() => {
+                              const host = getHostname(ref.source_url);
+                              const date = formatVerifiedDate(ref.last_verified_date, lang);
+                              const meta = [host, date].filter(Boolean).join(", ");
+                              return meta ? <span className="ml-1 font-mono-num">({meta})</span> : null;
+                            })()}
                           </span>
                         ))}
                       </div>
@@ -1292,11 +1320,18 @@ export function ChatView({
               })
             )}
             {loading && (
-              <div className="flex items-start">
+              <div className="flex items-center gap-2">
                 <div className="inline-flex items-center gap-2 rounded-xl border border-hairline bg-canvas px-4 py-3 text-sm text-ink-secondary">
                   <Loader2 className="h-4 w-4 animate-spin text-accent" aria-hidden="true" />
                   {t(lang, "chat.checking")}
                 </div>
+                <button
+                  type="button"
+                  onClick={cancelPendingRequest}
+                  className="inline-flex items-center rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-semibold text-ink-secondary hover:border-danger hover:text-danger transition-colors cursor-pointer"
+                >
+                  {lang === "hi" ? "रोकें" : lang === "bn" ? "থামান" : "Cancel"}
+                </button>
               </div>
             )}
             <div ref={endRef} />

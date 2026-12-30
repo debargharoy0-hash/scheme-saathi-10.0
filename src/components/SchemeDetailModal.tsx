@@ -26,6 +26,7 @@ import type {
   SchemeReview,
   User,
 } from "../types";
+import { formatVerifiedDate, getSchemeLinkLabel } from "../utils/urls";
 import { isSafeExternalHref, TrustBadge } from "./TrustBadge";
 
 interface TranslatedSchemeContent {
@@ -508,9 +509,12 @@ export function SchemeDetailModal({
                   linkBroken={scheme.trust.link_check?.status === "broken"}
                 />
                 <span className="hidden sm:inline text-ink-muted">
-                  {scheme.trust.last_verified_date
-                    ? t(lang, "detail.checked_on", { date: scheme.trust.last_verified_date })
-                    : t(lang, "trust.not_yet_verified")}
+                  {(() => {
+                    const verifiedLabel = formatVerifiedDate(scheme.trust.last_verified_date, lang);
+                    return verifiedLabel
+                      ? t(lang, "detail.checked_on", { date: verifiedLabel })
+                      : t(lang, "trust.not_yet_verified");
+                  })()}
                 </span>
               </>
             ) : (
@@ -607,7 +611,7 @@ export function SchemeDetailModal({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-accent-hover"
                     >
-                      {t(lang, "common.apply_portal")}
+                      {getSchemeLinkLabel(scheme.apply_url, lang, scheme.link_info)}
                       <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                     </a>
                   )}
@@ -794,18 +798,22 @@ export function SchemeDetailModal({
                     <div>
                       <dt className="font-medium text-ink-muted">{t(lang, "trust.last_verified")}</dt>
                       <dd className="mt-0.5 font-medium text-ink">
-                        {scheme.trust.last_verified_date ? (
-                          <>
-                            <span className="font-mono-num">{scheme.trust.last_verified_date}</span>
-                            {scheme.trust.verified_by && (
-                              <span className="ml-1.5 text-ink-muted">
-                                ({t(lang, "trust.verified_by", { actor: scheme.trust.verified_by })})
-                              </span>
-                            )}
-                          </>
-                        ) : (
-                          <span className="text-warn font-semibold">{t(lang, "trust.not_yet_verified")}</span>
-                        )}
+                        {(() => {
+                          const verifiedLabel = formatVerifiedDate(scheme.trust.last_verified_date, lang);
+                          if (!verifiedLabel) {
+                            return <span className="text-warn font-semibold">{t(lang, "trust.not_yet_verified")}</span>;
+                          }
+                          return (
+                            <>
+                              <span className="font-mono-num">{verifiedLabel}</span>
+                              {scheme.trust.verified_by && (
+                                <span className="ml-1.5 text-ink-muted">
+                                  ({t(lang, "trust.verified_by", { actor: scheme.trust.verified_by })})
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
                       </dd>
                     </div>
                     <div>

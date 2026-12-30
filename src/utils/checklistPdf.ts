@@ -15,10 +15,12 @@ const REQ_LABELS: Record<string, string> = {
   needs_verification: "Needs Verification",
 };
 
-// Keep PDF text safe for jsPDF built-in Helvetica (replaces Rupee symbol with Rs. for crisp rendering)
+// Keep PDF text safe for jsPDF built-in Helvetica (replaces Rupee symbol with Rs. for crisp rendering).
+// Built-in PDF Helvetica cannot shape Devanagari/Bengali scripts; disclose clearly instead of rendering blank text.
 function safePdfText(input: string | undefined | null): string {
   if (!input) return "";
-  return input
+  const raw = String(input).trim();
+  const cleaned = raw
     .replace(/₹/g, "Rs. ")
     .replace(/[–—]/g, "-")
     .replace(/[‘’]/g, "'")
@@ -27,6 +29,10 @@ function safePdfText(input: string | undefined | null): string {
     .replace(/[^\x20-\x7E\xA0-\xFF]/g, "")
     .replace(/\s+/g, " ")
     .trim();
+  if (!cleaned && /[\u0900-\u09FF]/.test(raw)) {
+    return "[Non-Latin text omitted — use Print (Ctrl+P) or switch to English for full PDF text]";
+  }
+  return cleaned;
 }
 
 export function exportSmartChecklistsToPdf(opts: {
@@ -129,7 +135,13 @@ export function exportSmartChecklistsToPdf(opts: {
     const na = docStatuses.filter((s) => s === "not_applicable").length;
     const verify = docStatuses.filter((s) => s === "needs_verification").length;
     const denominator = available + pending;
-    const progress = denominator > 0 ? Math.round((available / denominator) * 100) : 0;
+    const listIncomplete =
+      Boolean(checklist.has_unresolved_requirements) ||
+      checklist.list_completeness === "missing_source" ||
+      checklist.list_completeness === "partial_unverified" ||
+      !checklist.has_raw_documents ||
+      verify > 0;
+    const progress = denominator > 0 ? Math.max(0, Math.min(100, Math.round((available / denominator) * 100))) : 0;
 
     // Scheme banner box
     const titleLines = doc.splitTextToSize(safePdfText(checklist.scheme_title), contentWidth - 24) as string[];
@@ -145,7 +157,8 @@ export function exportSmartChecklistsToPdf(opts: {
     doc.setFont("helvetica", "normal");
     doc.setFontSize(9);
     doc.setTextColor(71, 85, 105);
-    const metaLine = `${checklist.is_state_scheme ? `State Scheme (${checklist.state})` : "Central Government Scheme"}  |  ${safePdfText(checklist.ministry)}  |  Source verified: ${checklist.checked_at}`;
+    const verifiedText = checklist.checked_at?.trim() ? `Record checked: ${checklist.checked_at}` : "Official verification pending";
+    const metaLine = `${checklist.is_state_scheme ? `State Scheme (${checklist.state})` : "Central Government Scheme"}  |  ${safePdfText(checklist.ministry)}  |  ${verifiedText}`;
     doc.text(doc.splitTextToSize(metaLine, contentWidth - 24) as string[], marginX + 12, y + 24 + titleLines.length * 14);
     y += boxHeight + 14;
 
@@ -176,6 +189,20 @@ export function exportSmartChecklistsToPdf(opts: {
       doc.text(c.label, cx + cardW / 2, y + 33, { align: "center" });
     });
     y += 56;
+
+    if (listIncomplete) {
+      ensureSpace(26);
+      writeWrapped(
+        "Note: All currently listed items above are tracked, but additional or unverified document requirements need confirmation on the official portal.",
+        marginX,
+        contentWidth,
+        8.5,
+        12,
+        "bold",
+        [161, 98, 7]
+      );
+      y += 6;
+    }
 
     // Non-sensitive profile summary (only if consented)
     const profileEntries = Object.entries(checklist.profile_summary || {});

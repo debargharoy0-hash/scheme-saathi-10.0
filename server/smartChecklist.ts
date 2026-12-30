@@ -22,6 +22,7 @@ interface CanonicalDocMetadata {
   official_source_url?: string;
   official_source_label?: string;
   is_verified_metadata: boolean;
+  document_category?: SmartChecklistDocument["document_category"];
   icon:
     | "id"
     | "card"
@@ -408,8 +409,24 @@ const CANONICAL_DOCS: CanonicalDocMetadata[] = [
     official_source_url: "https://www.digilocker.gov.in",
     official_source_label: "DigiLocker",
     is_verified_metadata: true,
+    document_category: "identity",
     icon: "id",
     patterns: [/\bphoto\s*id\b/i, /\bidentity\s*proof\b/i, /\bproof of identity\b/i, /\bid\s*proof\b/i, /\bpassport\b/i, /\bdriving licen[cs]e\b/i],
+  },
+  {
+    key: "email_contact",
+    label: "Active E-mail ID / Contact Details",
+    short_explanation: "A working email address (not a certificate to upload) used for OTP verification, registration, and application status alerts.",
+    why_required_generic: "Used for portal registration, login alerts, and official communication — this is contact information, not a physical certificate.",
+    issuing_authority: "Applicant-provided active email account",
+    where_to_obtain: "Use your own active email account (or a parent/guardian email if permitted by the scheme).",
+    application_procedure: "Keep access to the email inbox during registration and throughout verification to read OTPs and official notices.",
+    prerequisites: ["Active email address accessible to the applicant"],
+    preparation_tips: ["Double-check spelling before submitting.", "Check spam/junk folders for verification messages."],
+    is_verified_metadata: true,
+    document_category: "contact_info",
+    icon: "card",
+    patterns: [/\be-?mail\s*(id|address)?\b/i, /\bemail\s*(id|address)?\b/i],
   },
 ];
 
@@ -428,6 +445,17 @@ const FALLBACK_DOC_META: CanonicalDocMetadata = {
   patterns: [],
 };
 
+function inferDocCategory(meta: CanonicalDocMetadata): SmartChecklistDocument["document_category"] {
+  if (meta.document_category) return meta.document_category;
+  if (meta.key === "aadhaar" || meta.key === "pan" || meta.key === "voter_id" || meta.key === "identity_generic") return "identity";
+  if (meta.key === "bank_passbook" || meta.key === "income_cert") return "financial";
+  if (meta.key === "marksheet" || meta.key === "admission_proof" || meta.key === "fee_receipt" || meta.key === "gap_cert") return "academic";
+  if (meta.key === "email_contact") return "contact_info";
+  if (meta.key === "affidavit") return "application_form";
+  if (meta.key === "other") return "other";
+  return "certificate";
+}
+
 function classifyDocument(rawText: string): CanonicalDocMetadata {
   for (const meta of CANONICAL_DOCS) {
     if (meta.patterns.some((p) => p.test(rawText))) {
@@ -437,11 +465,33 @@ function classifyDocument(rawText: string): CanonicalDocMetadata {
   return FALLBACK_DOC_META;
 }
 
+interface ParsedRawSegment {
+  text: string;
+  stage?: SmartChecklistDocument["application_stage"];
+}
+
+function detectStageHeader(line: string): SmartChecklistDocument["application_stage"] | null {
+  const lower = line.toLowerCase().trim();
+  if (/^(during\s+application|at\s+the\s+time\s+of\s+application|for\s+fresh|fresh\s+applicant|stage\s*1)\b/.test(lower)) {
+    return "fresh";
+  }
+  if (/^(for\s+renewal|renewal\s+applicant|stage\s*2\s*.*renewal)\b/.test(lower)) {
+    return "renewal";
+  }
+  if (/^(after\s+(?:fellowship|scheme|application|grant)?\s*approval|post[\s-]*approval|upon\s+selection|after\s+selection|for\s+claiming|disbursement)\b/.test(lower)) {
+    return "post_approval";
+  }
+  return null;
+}
+
+const DOC_START_LOOKAHEAD =
+  "(?:Parental\\s+Income|Parents?'?\\s+Income|Family\\s+Income|An\\s+e-?mail|E-?mail|Email|Aadhaar|Aadhar|PAN|Caste|Income|Domicile|Residence|Ration|Bank|Passbook|Birth|Death|Marriage|Passport|Voter|Disability|Physically|Bonafide|Fee|Marksheet|Mark\\s*sheet|Category|Identity|Address|Proof|Copy|Certified|Certificate|Self-Certificate|Self-Declaration|Affidavit|Plan|Photo|Photograph|Salary|IT\\s*Return|Property|Land|EWS|LIG|MIG|Jan\\s*Aadhaar?|Gap|Medical|Udyam|MSME|GST|Endorsement|Acceptance|Quotations?|Industrial|Institute|Commitment|C\\.V\\.|CV|Letter|Documents?\\s+to\\s+be\\s+submitted|Any\\s+other|Other\\s+KYC|SSY|KYC)";
+
 /**
  * Cleanly splits raw schemes.json document text into individual requirement strings.
- * Preserves sentences and handles concatenated items like "CardCaste certificate" or "(i) ... (ii) ...".
+ * Preserves sentences and handles concatenated items like "detailsAadhaar NumberParental Income Certificate An e-mail ID Caste Certificate wherever required".
  */
-function splitRawDocumentText(raw: string): string[] {
+function splitRawDocumentSegments(raw: string): ParsedRawSegment[] {
   if (!raw || !raw.trim()) return [];
   let text = raw
     .replace(/\uFEFF/g, "")
@@ -451,13 +501,34 @@ function splitRawDocumentText(raw: string): string[] {
     .replace(/[\u2022\u25CF\u25AA\u25E6\u2023]/g, "\n")
     .trim();
 
+  // Separate explicit stage headers onto their own lines
+  text = text.replace(
+    /\s*(?=(?:During\s+application\s+submission|After\s+(?:fellowship|scheme|application|grant)?\s*approval|For\s+fresh\s+applicants?|For\s+renewal(?:\s+applicants?)?)\s*:)/gi,
+    "\n"
+  );
+  text = text.replace(
+    /((?:During\s+application\s+submission|After\s+(?:fellowship|scheme|application|grant)?\s*approval|For\s+fresh\s+applicants?|For\s+renewal(?:\s+applicants?)?)\s*:)\s*/gi,
+    "$1\n"
+  );
+
   // Separate explicit roman/numeric/alpha list markers
   text = text.replace(/\s+(?=\((?:[ivxIVX]{1,4}|\d{1,2}|[a-z])\)\s+)/g, "\n");
   text = text.replace(/(?<=[.;:])\s*(?=(?:[A-Z]\.\s+For\b|\d{1,2}\.\s+[A-Z]))/g, "\n");
+
   // Insert line break where lowercase/closing-paren meets a new capitalized document entry with no space
-  // e.g. "Copy.Caste Certificate", "CardCaste", "detailsCertificate", "ID.Aadhaar"
+  // e.g. "Copy.Caste Certificate", "detailsAadhaar", "NumberParental Income"
   text = text.replace(/(?<=[a-z0-9)\]])\.(?=[A-Z])/g, ".\n");
-  text = text.replace(/(?<=[a-z])(?=(?:Aadhaar|Aadhar|PAN|Caste|Income|Domicile|Residence|Ration|Bank|Birth|Death|Marriage|Passport|Voter|Disability|Physically|Bonafide|Fee|Marksheet|Mark\s*sheet|Category|Identity|Address|Proof|Copy|Certified|Certificate|Self-Certificate|Self-Declaration|Affidavit|Plan|Photo|Photograph|Salary|IT\s*Return|Property|Land|EWS|LIG|MIG|Jan\s*Aadhaar?|Gap|Medical|Udyam|MSME|GST|Any\s*other|Other\s*KYC|SSY|KYC)\b)/g, "\n");
+  text = text.replace(new RegExp(`(?<=[a-z0-9)])(?=${DOC_START_LOOKAHEAD}\\b)`, "g"), "\n");
+
+  // Also split space-separated glued document phrases (e.g. "Parental Income Certificate An e-mail ID Caste Certificate wherever required Disability Certificate wherever required")
+  text = text.replace(
+    new RegExp(
+      `(?<=\\b(?:Certificate|Number|ID|Card|Passbook|Details|required|applicable|Receipt|Marksheet|Photograph|Photo|Affidavit|Report|Letter|Resume|CV|C\\.V\\.))\\s+(?=${DOC_START_LOOKAHEAD}\\b)`,
+      "gi"
+    ),
+    "\n"
+  );
+
   // Split at section headers like "B. For Candidates..."
   text = text.replace(/(?<=[.)a-zA-Z0-9])\s*(?=[A-F]\.\s+For\s+)/g, "\n");
 
@@ -466,48 +537,83 @@ function splitRawDocumentText(raw: string): string[] {
     .map((l) => l.trim().replace(/^[•\-–—*]\s*/, "").replace(/^(?:\([ivxIVX\d a-z]+\)|\d+[.)])\s*/, "").trim())
     .filter((l) => l.length >= 3);
 
-  // Filter out pure noisy header lines that only say "Documents Required:" or "For Candidates..."
-  const cleaned: string[] = [];
+  const cleaned: ParsedRawSegment[] = [];
+  let currentStage: SmartChecklistDocument["application_stage"] | undefined;
   for (const line of lines) {
     const stripped = line.replace(/:+$/, "").trim();
-    if (/^(documents?\s*required|list of documents?|required documents?|supporting documents?|documents?)$/i.test(stripped)) {
+    if (/^(documents?\s*required|list of documents?|required documents?|supporting documents?|documents?\s*to\s*be\s*submitted|documents?)$/i.test(stripped)) {
       continue;
     }
-    // Keep track of overly long paragraphs (>280 chars) and split cleanly on sentence boundaries if needed
-    if (line.length > 280) {
+    const stageHit = detectStageHeader(stripped);
+    if (stageHit && stripped.length <= 65) {
+      currentStage = stageHit;
+      continue;
+    }
+    // Split long paragraphs (>260 chars) on sentence boundaries if needed
+    if (line.length > 260) {
       const sentences = line
         .split(/(?<=\.)\s+(?=[A-Z])/)
         .map((s) => s.trim())
         .filter((s) => s.length >= 5);
       if (sentences.length > 1) {
-        cleaned.push(...sentences);
+        for (const s of sentences) {
+          cleaned.push({ text: s.replace(/\.+$/, "").trim(), stage: currentStage });
+        }
         continue;
       }
     }
-    cleaned.push(line.replace(/\.+$/, "").trim());
+    cleaned.push({ text: line.replace(/\.+$/, "").trim(), stage: currentStage });
   }
 
   // Deduplicate exact case-insensitive repeats and merge continuation sentences back into the prior item
   const seen = new Set<string>();
-  const unique: string[] = [];
+  const unique: ParsedRawSegment[] = [];
   for (const item of cleaned) {
-    const trimmedItem = item.replace(/\.+$/, "").trim();
+    const trimmedItem = item.text.replace(/\.+$/, "").trim();
     if (
       unique.length > 0 &&
       /^(in that case|in such cases?|however|otherwise|note:|if so|only then|these should|this (?:must|should|will|is|can)|it (?:must|should|will|is|can)|for this|alternatively)/i.test(
         trimmedItem
       )
     ) {
-      unique[unique.length - 1] = `${unique[unique.length - 1]}. ${trimmedItem}`;
+      unique[unique.length - 1].text = `${unique[unique.length - 1].text}. ${trimmedItem}`;
       continue;
     }
     const key = trimmedItem.toLowerCase().replace(/\s+/g, " ");
     if (!seen.has(key) && trimmedItem.length >= 3) {
       seen.add(key);
-      unique.push(trimmedItem);
+      unique.push({ text: trimmedItem, stage: item.stage });
     }
   }
-  return unique.slice(0, 24);
+  return unique.slice(0, 32);
+}
+
+export function splitRawDocumentText(raw: string): string[] {
+  return splitRawDocumentSegments(raw).map((s) => s.text);
+}
+
+function detectAlternatives(rawText: string): string[] | undefined {
+  const cleaned = rawText.trim();
+  if (!/\b(?:or|either)\b/i.test(cleaned)) return undefined;
+  // Avoid false splits on generic prose like "or more" / "or higher" / "or equivalent" / "or less"
+  const normalized = cleaned.replace(/^either\s+/i, "");
+  const parts = normalized
+    .split(/\s*(?:,\s*or\s+|\s+or\s+|\/)\s*/i)
+    .map((p) => p.trim().replace(/^[.,;:]+|[.,;:]+$/g, ""))
+    .filter((p) => p.length >= 3 && !/^(more|less|above|below|higher|lower|equivalent|later|before|after|any|other|both)$/i.test(p));
+  if (parts.length >= 2 && parts.length <= 5) {
+    const docMatches = parts.filter((p) => classifyDocument(p).key !== "other" || /\b(id|card|certificate|proof|passbook|cheque|letter|bill|licence|license|passport|aadhaar|pan|voter|ration)\b/i.test(p));
+    if (docMatches.length >= 2) return parts;
+  }
+  return undefined;
+}
+
+function countDocKeywordsInSegment(rawText: string): number {
+  const hits = rawText.match(
+    /\b(aadhaar|aadhar|pan card|bank passbook|income certificate|caste certificate|disability certificate|domicile|ration card|birth certificate|marksheet|bonafide|e-?mail|photograph|affidavit|land record|death certificate|marriage certificate|voter id|udyam|gst|endorsement|acceptance letter)\b/gi
+  );
+  if (!hits) return 0;
+  return new Set(hits.map((h) => h.toLowerCase())).size;
 }
 
 /**
@@ -568,7 +674,7 @@ function detectRequirementLevel(rawText: string): {
 
   // Catch explicit conditional phrasing
   const condMatch =
-    /\b(if applicable|wherever applicable|as applicable|if any|in case of|in case\b|for (?:orphan|sc\/st|sc|st|obc|minority|ews|lig|mig|bpl|migrant|disabled|widow|female|girl|married|students?|wards?|candidates? whose))\b/i.test(
+    /\b(wherever required|where required|if applicable|wherever applicable|where applicable|as applicable|if any|in case of|in case\b|for (?:orphan|sc\/st|sc|st|obc|minority|ews|lig|mig|bpl|migrant|disabled|widow|female|girl|married|students?|wards?|candidates? whose))\b/i.test(
       lower
     ) ||
     /\bif the applicant\b/i.test(lower) ||
@@ -578,7 +684,9 @@ function detectRequirementLevel(rawText: string): {
   if (condMatch) {
     return {
       level: "conditional",
-      conditionNote: "Applies only if your situation matches the stated condition in the official record.",
+      conditionNote: /\bwherever required\b|\bwhere required\b/i.test(lower)
+        ? "Required wherever applicable (conditional) — verify whether this applies to your category or profile."
+        : "Applies only if your situation matches the stated condition in the official record.",
     };
   }
 
@@ -754,12 +862,14 @@ export function generateSchemeChecklist(opts: {
   const { scheme, useProfile, vaultDocTypes, existingStatuses } = opts;
   const activeProfile = useProfile ? opts.profile : undefined;
   const rawDocsText = (scheme.documents_full || "").trim();
-  const segments = splitRawDocumentText(rawDocsText);
+  const parsedSegments = splitRawDocumentSegments(rawDocsText);
+  const extractionWarnings: string[] = [];
 
   const items: SmartChecklistDocument[] = [];
   const usedIds = new Set<string>();
 
-  if (segments.length === 0) {
+  if (parsedSegments.length === 0) {
+    extractionWarnings.push("No structured document list was found in this scheme's catalogue record. Verify all requirements on the official portal before applying.");
     // NEVER invent mandatory documents when the official scheme record does not specify them
     items.push({
       id: `${scheme.slug}::needs_verification_1`,
@@ -770,6 +880,7 @@ export function generateSchemeChecklist(opts: {
       why_required: "To avoid giving incorrect or invented requirements, we have flagged this item for verification on the official portal.",
       requirement_level: "needs_verification",
       status: existingStatuses?.[`${scheme.slug}::needs_verification_1`] || "needs_verification",
+      document_category: "other",
       validity_or_format: undefined,
       issuing_authority: "Check official scheme guidelines",
       where_to_obtain: "Open the official scheme link to review the exact documents list before applying.",
@@ -786,11 +897,17 @@ export function generateSchemeChecklist(opts: {
       icon: "document",
     });
   } else {
-    segments.forEach((segment, idx) => {
+    let hasAmbiguousBlob = false;
+    parsedSegments.forEach(({ text: segment, stage }, idx) => {
       const meta = classifyDocument(segment);
       const { level: baseLevel, conditionNote } = detectRequirementLevel(segment);
       const validity = extractValidityOrFormat(segment);
+      const alternatives = detectAlternatives(segment);
       const profileCtx = applyProfileContext(segment, meta, baseLevel, activeProfile);
+
+      if (segment.length > 200 && countDocKeywordsInSegment(segment) >= 2) {
+        hasAmbiguousBlob = true;
+      }
 
       let docId = `${scheme.slug}::${meta.key}_${idx + 1}`;
       while (usedIds.has(docId)) {
@@ -806,7 +923,7 @@ export function generateSchemeChecklist(opts: {
           : meta.why_required_generic;
 
       const vaultType = meta.key === "caste_cert" ? "other" : meta.key === "domicile_cert" ? "residence_cert" : meta.key;
-      const inVault = Boolean(vaultDocTypes?.has(vaultType));
+      const inVault = meta.key !== "email_contact" && Boolean(vaultDocTypes?.has(vaultType));
 
       const savedStatus = existingStatuses?.[docId];
       const finalStatus: DocumentStatus = savedStatus || profileCtx.suggestedStatus;
@@ -820,6 +937,10 @@ export function generateSchemeChecklist(opts: {
         why_required: whyRequired,
         requirement_level: profileCtx.level,
         status: finalStatus,
+        document_category: inferDocCategory(meta),
+        application_stage: stage,
+        condition_applicability: conditionNote,
+        alternatives,
         validity_or_format: validity,
         issuing_authority: meta.issuing_authority,
         where_to_obtain: meta.where_to_obtain,
@@ -837,7 +958,26 @@ export function generateSchemeChecklist(opts: {
         icon: meta.icon,
       });
     });
+
+    if (hasAmbiguousBlob) {
+      extractionWarnings.push("Some source lines contain multiple combined document requirements. Verify each required document on the official portal.");
+    }
+    if (items.some((i) => i.requirement_level === "needs_verification" || i.canonical_key === "other")) {
+      extractionWarnings.push("One or more listed requirements could not be fully verified automatically. Check the official guidelines.");
+    }
   }
+
+  const hasUnresolvedRequirements =
+    parsedSegments.length === 0 ||
+    extractionWarnings.length > 0 ||
+    items.some((i) => i.requirement_level === "needs_verification" || i.status === "needs_verification" || i.canonical_key === "other");
+
+  const listCompleteness: SmartChecklistPayload["list_completeness"] =
+    parsedSegments.length === 0
+      ? "missing_source"
+      : hasUnresolvedRequirements
+        ? "partial_unverified"
+        : "reviewed";
 
   return {
     scheme_slug: scheme.slug,
@@ -853,6 +993,9 @@ export function generateSchemeChecklist(opts: {
     application_steps: scheme.application_steps || [],
     has_raw_documents: rawDocsText.length > 0,
     documents: items,
+    extraction_warnings: extractionWarnings.length > 0 ? extractionWarnings : undefined,
+    has_unresolved_requirements: hasUnresolvedRequirements,
+    list_completeness: listCompleteness,
     profile_used: Boolean(activeProfile && Object.keys(activeProfile).length > 0),
     profile_summary: buildSanitizedProfileSummary(activeProfile),
     generated_at: new Date().toISOString(),

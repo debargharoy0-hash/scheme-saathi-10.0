@@ -11,6 +11,7 @@ import type {
   ComparatorSchemeColumn,
   ComparisonVoiceScript,
   CompatibilityCheckFactor,
+  CompatibilityDecision,
   CompatibilityExcerpt,
   CompatibilityOutcome,
   CompatibilitySchemeEligibility,
@@ -21,6 +22,7 @@ import type {
   SchemeComparisonResult,
   SchemeCompatibilityResult,
   SchemeRecord,
+  SeparatedCompatibilityStatus,
   VoiceExplanationSection,
 } from "./types.ts";
 
@@ -1298,11 +1300,17 @@ function findMatchingSentence(text: string, regex: RegExp, maxLen = 220): string
   return snippet.length > maxLen ? `${snippet.slice(0, maxLen - 1).trim()}…` : snippet;
 }
 
+const APPLICATION_BAR_REGEX =
+  /\b(cannot\s+apply\s+for\s+(?:any\s+)?(?:other|another)|shall\s+not\s+apply\s+for\s+(?:any\s+)?(?:other|another)|not\s+permitted\s+to\s+apply\s+for\s+(?:any\s+)?(?:other|another)|only\s+one\s+(?:scholarship\s+)?application|multiple\s+applications?\s+(?:are\s+)?(?:not\s+allowed|barred|prohibited)|barred\s+from\s+applying)\b/i;
+
+const APPLICATION_PERMISSION_REGEX =
+  /\b(may\s+apply\s+for\s+(?:more\s+than\s+one|multiple|other)|can\s+apply\s+for\s+(?:multiple|other)\s+schemes?|allowed\s+to\s+apply\s+for\s+(?:other|multiple))\b/i;
+
 const RESTRICTION_REGEX =
   /\b(cannot avail|shall not be eligible|not be eligible if|not eligible if.{0,40}?(?:other|another|already|availing|receiving)|already (?:availing|receiving|benefiting|taking).{0,55}?(?:scheme|scholarship|pension|benefit|assistance|subsidy)|in receipt of (?:any )?(?:other|another)|receiving (?:any )?(?:other|another) (?:government )?(?:scheme|scholarship|pension|financial assistance|subsidy)|double benefit|duplicate benefit|only one (?:scheme|scholarship|pension|benefit)|not permitted to avail|barred from receiving|cannot receive.{0,40}?(?:simultaneous|both|another)|overlapping.{0,30}?(?:benefit|assistance|scheme)|same purpose.{0,40}?(?:other|another|scheme))\b/i;
 
 const HARD_BAR_REGEX =
-  /\b(shall not be eligible|barred from receiving|double benefit is not|cannot avail any other|not eligible if already receiving.{0,40}?(?:government|scholarship|pension|benefit)|only one (?:scholarship|pension|scheme) can be availed|no simultaneous|cannot receive benefits? from any other)\b/i;
+  /\b(shall not be eligible|barred from receiving|double benefit is not|cannot avail any other|already availing (?:the )?benefit from any other|not eligible if already receiving.{0,40}?(?:government|scholarship|pension|benefit)|only one (?:scholarship|pension|scheme) can be availed|no simultaneous|cannot receive benefits? from any other)\b/i;
 
 const PERMISSION_REGEX =
   /\b(in addition to (?:any )?other|over and above (?:any )?other|can be availed alongside|not barred from.{0,35}?other|irrespective of.{0,35}?other scheme|even if.{0,35}?receiving another|may also avail.{0,30}?other)\b/i;
@@ -1349,10 +1357,12 @@ export function analyzeSchemeCompatibility(opts: {
 
     const restrictionExcerpt = findMatchingSentence(fullRuleText, RESTRICTION_REGEX);
     const permissionExcerpt = findMatchingSentence(fullRuleText, PERMISSION_REGEX);
+    const applicationBarExcerpt = findMatchingSentence(fullRuleText, APPLICATION_BAR_REGEX);
     const declarationExcerpt = findMatchingSentence(
       `${fullRuleText}\n${scheme.documents_full || ""}`,
       DECLARATION_REGEX
     );
+    const hasExclusionsText = Boolean((scheme.exclusions_full || "").trim().length > 5);
 
     const elig = activeProfile ? evaluateEligibility(scheme, activeProfile, lang) : null;
 
@@ -1375,6 +1385,9 @@ export function analyzeSchemeCompatibility(opts: {
       permission_excerpt: permissionExcerpt,
       declaration_required: Boolean(declarationExcerpt),
       declaration_excerpt: declarationExcerpt,
+      has_application_bar: Boolean(applicationBarExcerpt),
+      application_bar_excerpt: applicationBarExcerpt,
+      has_exclusions_text: hasExclusionsText,
     };
   });
 
@@ -1385,22 +1398,237 @@ export function analyzeSchemeCompatibility(opts: {
   const differentDepartments = new Set(ministries).size > 1;
 
   const anyRestriction = perScheme.some((s) => s.has_explicit_restriction);
+  const anyPermission = perScheme.some((s) => s.has_explicit_permission);
+  const anyApplicationBar = perScheme.some((s) => s.has_application_bar);
+  const allAppPermitted =
+    schemes.length >= 2 &&
+    schemes.every((s) =>
+      APPLICATION_PERMISSION_REGEX.test(
+        `${s.exclusions_full || ""} ${s.eligibility_full || ""} ${s.important_instructions || ""}`
+      )
+    ) &&
+    !anyApplicationBar;
   const hardBarCount = schemes.filter((s) =>
     HARD_BAR_REGEX.test(`${s.exclusions_full || ""} ${s.eligibility_full || ""} ${s.important_instructions || ""}`)
   ).length;
   const allExplicitlyPermitted =
     perScheme.length >= 2 && perScheme.every((s) => s.has_explicit_permission) && !anyRestriction;
   const anyDeclaration = perScheme.some((s) => s.declaration_required);
+  const missingExclusionsSchemes = perScheme.filter((s) => !s.has_exclusions_text);
+  const restrictingSchemes = perScheme.filter((s) => s.has_explicit_restriction);
+  const appBarSchemes = perScheme.filter((s) => s.has_application_bar);
+  const allVerifiedDates = schemes.every((s) => Boolean((s.checked_at || "").trim()));
+  const baseVerificationStatus: CompatibilityDecision["verification_status"] = allVerifiedDates
+    ? "verified_record"
+    : missingExclusionsSchemes.length === schemes.length
+      ? "unverified_record"
+      : "partial_record";
 
-  // Determine exact outcome without fabricating rules:
-  // - Never assume compatible just because departments differ.
-  // - Never assume incompatible just because benefits look similar.
-  let outcome: CompatibilityOutcome = "unavailable";
-  if (hardBarCount > 0 && samePurpose && !allExplicitlyPermitted) {
-    outcome = "restricted";
+  // 1. Separate decision: "Can I apply for both schemes?"
+  let appStatus: SeparatedCompatibilityStatus = "insufficient_information";
+  if (anyApplicationBar && allAppPermitted) {
+    appStatus = "conflicting_information";
+  } else if (anyApplicationBar) {
+    appStatus = "restricted";
+  } else if (allAppPermitted) {
+    appStatus = "appears_permitted";
+  } else if (anyDeclaration) {
+    appStatus = "conditional";
+  } else {
+    appStatus = "insufficient_information";
+  }
+
+  const appSourceScheme = appBarSchemes[0] || perScheme.find((s) => s.declaration_required) || perScheme[0];
+  const appUncertaintyNote =
+    missingExclusionsSchemes.length > 0
+      ? lang === "hi"
+        ? `नोट: ${missingExclusionsSchemes.map((s) => s.short_label).join(", ")} के संग्रहीत रिकॉर्ड में अलग अपवाद (Exclusions) पाठ उपलब्ध नहीं है।`
+        : lang === "bn"
+          ? `দ্রষ্টব্য: ${missingExclusionsSchemes.map((s) => s.short_label).join(", ")}-এর সংরক্ষিত রেকর্ডে আলাদা ব্যতিক্রম (Exclusions) লেখা নেই।`
+          : `Note: Stored record for ${missingExclusionsSchemes.map((s) => s.short_label).join(", ")} has no separate exclusions text — silence does not confirm permission.`
+      : lang === "hi"
+        ? "आवेदन करने और एक साथ लाभ लेने के नियम अलग-अलग हो सकते हैं।"
+        : lang === "bn"
+          ? "আবেদন করা এবং একসাথে সুবিধা নেওয়ার নিয়ম আলাদা হতে পারে।"
+          : "Rules for submitting applications and receiving final disbursements can differ.";
+
+  const application_submission: CompatibilityDecision = {
+    status: appStatus,
+    title:
+      appStatus === "restricted"
+        ? lang === "hi" ? "दोनों आवेदन करने पर प्रतिबंध मिला" : lang === "bn" ? "উভয় আবেদন করার ওপর নিষেধাজ্ঞা পাওয়া গেছে" : "Restricted — Application Bar Found"
+        : appStatus === "appears_permitted"
+          ? lang === "hi" ? "दोनों आवेदन अनुमत प्रतीत होते हैं" : lang === "bn" ? "উভয় আবেদন অনুমোদিত বলে মনে হয়" : "Appears Permitted"
+          : appStatus === "conditional"
+            ? lang === "hi" ? "शर्त-आधारित (घोषणा-पत्र आवश्यक)" : lang === "bn" ? "শর্তসাপেক্ষ (ঘোষণাপত্র প্রয়োজন)" : "Conditional — Declaration Required"
+            : appStatus === "conflicting_information"
+              ? lang === "hi" ? "परस्पर विरोधी जानकारी" : lang === "bn" ? "পরস্পরবিরোধী তথ্য" : "Conflicting Information"
+              : lang === "hi" ? "पर्याप्त जानकारी नहीं" : lang === "bn" ? "পর্যাপ্ত তথ্য নেই" : "Insufficient Information",
+    explanation:
+      appStatus === "restricted"
+        ? lang === "hi"
+          ? `${appSourceScheme?.short_label} (${appSourceScheme?.title}) के रिकॉर्ड में अन्य समान योजना में आवेदन करने पर रोक का उल्लेख है।`
+          : lang === "bn"
+            ? `${appSourceScheme?.short_label} (${appSourceScheme?.title})-এর রেকর্ডে অন্য প্রকল্পে আবেদন করার ওপর নিষেধাজ্ঞার উল্লেখ আছে।`
+            : `Stored rules for ${appSourceScheme?.short_label} (${appSourceScheme?.title}) contain wording restricting submitting another application.`
+        : appStatus === "appears_permitted"
+          ? lang === "hi"
+            ? "दोनों योजनाओं के उपलब्ध रिकॉर्ड अलग-अलग आवेदन की अनुमति देने का संकेत देते हैं, लेकिन अंतिम लाभ स्वीकृति से पहले नियम अवश्य जाँचें।"
+            : lang === "bn"
+              ? "উভয় প্রকল্পের রেকর্ডে আলাদাভাবে আবেদন করার অনুমতির ইঙ্গিত রয়েছে, তবে চূড়ান্ত সুবিধা নেওয়ার আগে নিয়ম যাচাই করুন।"
+              : "Stored records indicate submitting applications separately may be permitted. Receiving both benefits simultaneously is checked separately below."
+          : appStatus === "conditional"
+            ? lang === "hi"
+              ? "आवेदन के समय अन्य योजनाओं के बारे में स्व-घोषणापत्र या NOC देना पड़ सकता है। आवेदन करने से पहले घोषणा की शर्तें पढ़ें।"
+              : lang === "bn"
+                ? "আবেদনের সময় অন্য প্রকল্প সম্পর্কে স্ব-ঘোষণাপত্র বা NOC দিতে হতে পারে। আগে ঘোষণার শর্তগুলি পড়ুন।"
+                : "At least one scheme mentions a declaration, affidavit, or undertaking regarding other schemes during application."
+            : lang === "hi"
+              ? "संग्रहीत रिकॉर्ड में यह स्पष्ट नहीं लिखा है कि आप दोनों योजनाओं में एक साथ आवेदन जमा कर सकते हैं या नहीं। आवेदन करना और दोनों का लाभ लेना अलग-अलग नियम हैं।"
+              : lang === "bn"
+                ? "সংরক্ষিত রেকর্ডে স্পষ্টভাবে লেখা নেই যে আপনি উভয় প্রকল্পে একসাথে আবেদন জমা দিতে পারবেন কিনা। আবেদন জমা দেওয়া ও উভয় সুবিধা নেওয়া আলাদা নিয়ম।"
+                : "Stored records do not explicitly state whether you may submit applications to both schemes at the same time. Note: submitting an application is separate from receiving benefits from both.",
+    scope:
+      lang === "hi" ? "केवल आवेदन जमा करना" : lang === "bn" ? "শুধুমাত্র আবেদন জমা দেওয়া" : "Application submission only",
+    source_excerpt: appSourceScheme?.application_bar_excerpt || appSourceScheme?.declaration_excerpt || "",
+    source_url: appSourceScheme?.source_url || "",
+    verification_status: baseVerificationStatus,
+    uncertainty_note: appUncertaintyNote,
+    next_action:
+      lang === "hi"
+        ? "आवेदन करने से पहले दोनों आधिकारिक पोर्टल के निर्देश और पोर्टल-स्तरीय डुप्लीकेट नियम पढ़ें।"
+        : lang === "bn"
+          ? "আবেদন জমা দেওয়ার আগে দুটি সরকারি পোর্টালের নির্দেশিকা ও ডুপ্লিকেট আবেদনের নিয়ম পড়ুন।"
+          : "Check both official portals for application-level rules before submitting multiple applications.",
+  };
+
+  // 2. Separate decision: "Can I receive benefits from both schemes?"
+  let benefitStatus: SeparatedCompatibilityStatus = "insufficient_information";
+  if (anyRestriction && anyPermission) {
+    benefitStatus = "conflicting_information";
+  } else if (hardBarCount > 0 && samePurpose && !allExplicitlyPermitted) {
+    benefitStatus = "restricted";
   } else if (anyRestriction || anyDeclaration) {
-    outcome = "conditional";
+    benefitStatus = "conditional";
   } else if (allExplicitlyPermitted) {
+    benefitStatus =
+      activeProfile && perScheme.some((s) => s.individual_status === "needs_info")
+        ? "individual_eligibility_unknown"
+        : "appears_permitted";
+  } else {
+    benefitStatus = "insufficient_information";
+  }
+
+  const benefitSourceScheme = restrictingSchemes[0] || perScheme.find((s) => s.has_explicit_permission) || perScheme[0];
+  const benefitUncertaintyNote =
+    missingExclusionsSchemes.length > 0
+      ? lang === "hi"
+        ? `${missingExclusionsSchemes.map((s) => s.short_label).join(", ")} में अलग अपवाद (Exclusions) पाठ उपलब्ध नहीं है — इसे अनुमति न मानें।`
+        : lang === "bn"
+          ? `${missingExclusionsSchemes.map((s) => s.short_label).join(", ")}-এর রেকর্ডে আলাদা ব্যতিক্রম (Exclusions) নেই — এটিকে অনুমতি হিসেবে ধরবেন না।`
+          : `No separate exclusions text is stored for ${missingExclusionsSchemes.map((s) => s.short_label).join(", ")} — never assume missing text means permission.`
+      : lang === "hi"
+        ? "अलग-अलग विभाग होने का मतलब यह नहीं है कि दोनों लाभ एक साथ मिल सकते हैं।"
+        : lang === "bn"
+          ? "আলাদা দপ্তর মানেই উভয় সুবিধা একসাথে পাওয়া যাবে এমন নয়।"
+          : "Different departments or silence in guidelines do not guarantee simultaneous benefit receipt.";
+
+  const benefit_receipt: CompatibilityDecision = {
+    status: benefitStatus,
+    title:
+      benefitStatus === "restricted"
+        ? lang === "hi" ? "एक साथ लाभ लेना प्रतिबंधित प्रतीत होता है" : lang === "bn" ? "একসাথে সুবিধা নেওয়া সীমিত / নিষিদ্ধ" : "Restricted — Overlapping Benefit Bar"
+        : benefitStatus === "conditional"
+          ? lang === "hi" ? "शर्त-आधारित — सत्यापन आवश्यक" : lang === "bn" ? "শর্তসাপেক্ষ — যাচাই প্রয়োজন" : "Conditional — Verify Exclusions"
+          : benefitStatus === "conflicting_information"
+            ? lang === "hi" ? "परस्पर विरोधी जानकारी" : lang === "bn" ? "পরস্পরবিরোধী তথ্য" : "Conflicting Information"
+            : benefitStatus === "appears_permitted"
+              ? lang === "hi" ? "एक साथ लाभ अनुमत प्रतीत होता है" : lang === "bn" ? "একসাথে সুবিধা অনুমোদিত বলে মনে হয়" : "Appears Permitted"
+              : benefitStatus === "individual_eligibility_unknown"
+                ? lang === "hi" ? "व्यक्तिगत पात्रता अज्ञात है" : lang === "bn" ? "ব্যক্তিগত যোগ্যতা অজানা" : "Individual Eligibility Unknown"
+                : lang === "hi" ? "पर्याप्त जानकारी नहीं" : lang === "bn" ? "পর্যাপ্ত তথ্য নেই" : "Insufficient Information",
+    explanation:
+      benefitStatus === "restricted"
+        ? lang === "hi"
+          ? `${restrictingSchemes.map((s) => `${s.short_label} (${s.title})`).join(" और ")} के आधिकारिक अपवादों में अन्य समान योजना/छात्रवृत्ति से एक साथ लाभ लेने पर रोक लिखी है।`
+          : lang === "bn"
+            ? `${restrictingSchemes.map((s) => `${s.short_label} (${s.title})`).join(" ও ")}-এর সরকারি ব্যতিক্রমে একই ধরনের অন্য প্রকল্প/বৃত্তি থেকে একসাথে সুবিধা নেওয়ার ওপর নিষেধাজ্ঞা আছে।`
+            : `Official stored exclusions for ${restrictingSchemes.map((s) => `${s.short_label} (${s.title})`).join(" and ")} restrict receiving overlapping benefits from another government scheme in the same domain.`
+        : benefitStatus === "conditional"
+          ? lang === "hi"
+            ? "योजना रिकॉर्ड में शर्तें, आंशिक प्रतिबंध या गैर-प्राप्ति घोषणा-पत्र का उल्लेख है। किसी भी एक योजना का लाभ स्वीकार करने से पहले पुष्टि करें।"
+            : lang === "bn"
+              ? "রেকর্ডে শর্ত, আংশিক নিষেধাজ্ঞা বা অ-প্রাপ্তির ঘোষণাপত্রের উল্লেখ আছে। কোনো একটির সুবিধা গ্রহণ করার আগে যাচাই করুন।"
+              : "Stored records mention restrictions, conditions, or non-receipt declarations that must be verified before accepting benefits from both schemes."
+          : benefitStatus === "conflicting_information"
+            ? lang === "hi"
+              ? "रिकॉर्ड में अनुमति और प्रतिबंध दोनों तरह के संकेत हैं। संबंधित विभाग से लिखित पुष्टि आवश्यक है।"
+              : lang === "bn"
+                ? "রেকর্ডে অনুমতি এবং নিষেধাজ্ঞা উভয়ের ইঙ্গিত পাওয়া গেছে। সংশ্লিষ্ট দপ্তরের লিখিত নিশ্চিতকরণ প্রয়োজন।"
+                : "Stored text contains both permission-like and restriction-like wording. Written confirmation from the department is required."
+            : benefitStatus === "appears_permitted"
+              ? lang === "hi"
+                ? "दोनों योजनाओं के उपलब्ध पाठ एक साथ लाभ लेने की अनुमति देते दिखते हैं, बशर्ते आप दोनों की व्यक्तिगत शर्तें पूरी करें।"
+                : lang === "bn"
+                  ? "উভয় প্রকল্পের নথিতে একসাথে সুবিধা নেওয়ার অনুমতির ইঙ্গিত রয়েছে, যদি আপনি প্রতিটি শর্ত পূরণ করেন।"
+                  : "Both stored scheme records contain explicit wording indicating benefits may be availed alongside other schemes, subject to individual eligibility."
+              : benefitStatus === "individual_eligibility_unknown"
+                ? lang === "hi"
+                  ? "योजनाएँ एक साथ मिल सकती हैं, पर आपकी व्यक्तिगत पात्रता की पुष्टि के लिए कुछ जानकारी अधूरी है।"
+                  : lang === "bn"
+                    ? "প্রকল্পগুলি একসাথে পাওয়া যেতে পারে, কিন্তু আপনার ব্যক্তিগত যোগ্যতা নিশ্চিত করতে আরও তথ্য প্রয়োজন।"
+                    : "Combined receipt appears permitted in stored text, but your individual eligibility for one or more schemes needs further confirmation."
+                : lang === "hi"
+                  ? "संग्रहीत रिकॉर्ड यह पुष्टि नहीं करते कि दोनों लाभ एक साथ लिए जा सकते हैं या नहीं। कृपया विभाग से पुष्टि करें।"
+                  : lang === "bn"
+                    ? "সংরক্ষিত রেকর্ড নিশ্চিত করে না যে উভয় সুবিধা একসাথে নেওয়া যাবে কিনা। দয়া করে দপ্তরে যাচাই করুন।"
+                    : "Stored records do not provide enough evidence to confirm or deny whether benefits from both schemes may be received together.",
+    scope:
+      lang === "hi" ? "अंतिम लाभ प्राप्त करना" : lang === "bn" ? "চূড়ান্ত সুবিধা গ্রহণ" : "Simultaneous benefit receipt",
+    source_excerpt: benefitSourceScheme?.restriction_excerpt || benefitSourceScheme?.permission_excerpt || "",
+    source_url: benefitSourceScheme?.source_url || "",
+    verification_status: baseVerificationStatus,
+    uncertainty_note: benefitUncertaintyNote,
+    next_action:
+      benefitStatus === "restricted" || benefitStatus === "conditional"
+        ? lang === "hi"
+          ? "दोनों लाभ स्वीकार न करें जब तक दोनों विभाग लिखित में अनुमति न दें। आवश्यकता होने पर केवल एक बेहतर विकल्प चुनें।"
+          : lang === "bn"
+            ? "দুটি দপ্তরের লিখিত নিশ্চিতকরণ ছাড়া উভয় সুবিধা গ্রহণ করবেন না। প্রয়োজনে একটি উপযুক্ত বিকল্প বেছে নিন।"
+            : "Do not accept disbursements from both until both administering authorities confirm in writing whether combining is allowed."
+        : lang === "hi"
+          ? "स्वीकृति से पहले आधिकारिक दिशानिर्देश, अपवाद और नवीनतम अधिसूचना देखें।"
+          : lang === "bn"
+            ? "সুবিধা গ্রহণের আগে সরকারি নির্দেশিকা, ব্যতিক্রম ও সাম্প্রতিক বিজ্ঞপ্তি দেখুন।"
+            : "Confirm latest exclusions, government notifications, and official portal FAQs before accepting benefits.",
+  };
+
+  const before_accepting_checks: string[] =
+    lang === "hi"
+      ? [
+          "दोनों योजनाओं के नवीनतम आधिकारिक दिशानिर्देशों में 'एक से अधिक लाभ' / 'Exclusions' खंड पढ़ें।",
+          "यदि किसी फॉर्म में 'अन्य छात्रवृत्ति/योजना से लाभ नहीं ले रहे हैं' घोषणा-पत्र है, तो केवल सत्य जानकारी दें।",
+          "एक ही शैक्षणिक वर्ष/उद्देश्य के लिए भुगतान स्वीकार करने से पहले संबंधित नोडल अधिकारी से पुष्टि करें।",
+        ]
+      : lang === "bn"
+        ? [
+            "দুটি প্রকল্পের সাম্প্রতিক সরকারি নির্দেশিকায় 'একাধিক সুবিধা' / 'Exclusions' অংশটি পড়ুন।",
+            "কোনো ফর্মে 'অন্য বৃত্তি/প্রকল্পের সুবিধা নিচ্ছি না' ঘোষণাপত্র থাকলে কেবল সত্য তথ্য দিন।",
+            "একই শিক্ষাবর্ষ/উদ্দেশ্যের জন্য অর্থ গ্রহণের আগে সংশ্লিষ্ট নোডাল অফিসারের সাথে নিশ্চিত করুন।",
+          ]
+        : [
+            "Read the latest 'Exclusions' / 'Multiple Benefits' clause on each scheme's official guidelines PDF.",
+            "If either application asks you to declare you are not receiving another benefit, answer strictly truthfully.",
+            "Confirm in writing with the nodal officer before accepting overlapping disbursements for the same course or purpose.",
+          ];
+
+  // Backward-compatible summary outcome mapped strictly from benefit_receipt
+  let outcome: CompatibilityOutcome = "unavailable";
+  if (benefitStatus === "restricted") {
+    outcome = "restricted";
+  } else if (benefitStatus === "conditional" || benefitStatus === "conflicting_information") {
+    outcome = "conditional";
+  } else if (benefitStatus === "appears_permitted") {
     outcome = "permitted";
   } else {
     outcome = "unavailable";
@@ -1643,6 +1871,9 @@ export function analyzeSchemeCompatibility(opts: {
     outcome_title: outcomeTitles[outcome][lang] || outcomeTitles[outcome].en,
     simple_explanation,
     warning_banner,
+    application_submission,
+    benefit_receipt,
+    before_accepting_checks,
     factors,
     schemes: perScheme,
     additional_checks: Array.from(new Set(additional_checks)).slice(0, 6),

@@ -22,18 +22,20 @@ export function getAuthHeaders(): Record<string, string> {
 }
 
 function defaultTimeoutForUrl(url: string): number {
+  if (url.startsWith("/api/chat")) return 25_000;
+  if (url.startsWith("/api/rejection/diagnose")) return 20_000;
+  if (url.startsWith("/api/schemes/translate-batch")) return 25_000;
+  if (url.startsWith("/api/comparator/")) return 35_000;
   if (
-    url.startsWith("/api/chat") ||
     url.startsWith("/api/speech/") ||
     url.startsWith("/api/documents") ||
-    url.startsWith("/api/rejection/") ||
-    url.startsWith("/api/comparator/") ||
+    url.startsWith("/api/rejection/extract") ||
     url.startsWith("/api/admin/media/") ||
     url.startsWith("/api/admin/ai/")
   ) {
-    return 180_000;
+    return 90_000;
   }
-  return 30_000;
+  return 25_000;
 }
 
 export async function apiFetch<T = unknown>(

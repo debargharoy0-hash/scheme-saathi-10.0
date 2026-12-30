@@ -16,7 +16,8 @@ const STATUS_LABELS: Record<ComparatorCriterionStatus, string> = {
 
 function safePdfText(input: string | undefined | null): string {
   if (!input) return "";
-  return input
+  const raw = String(input).trim();
+  const cleaned = raw
     .replace(/₹/g, "Rs. ")
     .replace(/[–—]/g, "-")
     .replace(/[‘’]/g, "'")
@@ -25,6 +26,10 @@ function safePdfText(input: string | undefined | null): string {
     .replace(/[^\x20-\x7E\xA0-\xFF]/g, "")
     .replace(/\s+/g, " ")
     .trim();
+  if (!cleaned && /[\u0900-\u09FF]/.test(raw)) {
+    return "[Non-Latin text omitted — use Print (Ctrl+P) or switch to English for full PDF text]";
+  }
+  return cleaned;
 }
 
 export function exportComparisonToPdf(opts: {
@@ -365,20 +370,54 @@ export function exportComparisonToPdf(opts: {
     y += 4;
   }
 
-  // Compatibility Check (Can I Apply for Both?)
+  // Compatibility Check (Separated decisions: Apply vs Receive Benefits)
   if (compatibility) {
-    writeSectionHeading("Can I Apply for Both? (Compatibility Check)");
-    writeWrapped(
-      `Outcome: ${compatibility.outcome_title}`,
-      marginX + 4,
-      contentWidth - 8,
-      9,
-      12,
-      "bold",
-      [16, 42, 67]
-    );
-    writeWrapped(compatibility.simple_explanation, marginX + 4, contentWidth - 8, 8.2, 11.2);
-    y += 3;
+    writeSectionHeading("Scheme Compatibility Check");
+    if (compatibility.application_submission && compatibility.benefit_receipt) {
+      writeWrapped(
+        `Can I apply for both schemes? ${compatibility.application_submission.title}`,
+        marginX + 4,
+        contentWidth - 8,
+        9,
+        12,
+        "bold",
+        [16, 42, 67]
+      );
+      writeWrapped(compatibility.application_submission.explanation, marginX + 4, contentWidth - 8, 8.2, 11.2);
+      y += 2;
+      writeWrapped(
+        `Can I receive benefits from both schemes? ${compatibility.benefit_receipt.title}`,
+        marginX + 4,
+        contentWidth - 8,
+        9,
+        12,
+        "bold",
+        [16, 42, 67]
+      );
+      writeWrapped(compatibility.benefit_receipt.explanation, marginX + 4, contentWidth - 8, 8.2, 11.2);
+      if (compatibility.benefit_receipt.source_excerpt) {
+        writeWrapped(
+          `Excerpt: "${compatibility.benefit_receipt.source_excerpt}"`,
+          marginX + 8,
+          contentWidth - 16,
+          7.6,
+          10.5
+        );
+      }
+      y += 3;
+    } else {
+      writeWrapped(
+        `Outcome: ${compatibility.outcome_title}`,
+        marginX + 4,
+        contentWidth - 8,
+        9,
+        12,
+        "bold",
+        [16, 42, 67]
+      );
+      writeWrapped(compatibility.simple_explanation, marginX + 4, contentWidth - 8, 8.2, 11.2);
+      y += 3;
+    }
     for (const f of compatibility.factors) {
       writeWrapped(
         `- ${f.label}: ${f.detail}`,

@@ -591,6 +591,13 @@ export default function App() {
         lang={lang}
         onNavigate={handleFooterNavigate}
         footerNote={siteData?.settings?.footer_note || siteData?.cms?.footer_text}
+        onOpenAdminLogin={() => {
+          if (user?.role === "admin") {
+            setActiveView("admin");
+          } else {
+            setAdminModalOpen(true);
+          }
+        }}
       />
 
       {selectedSlug && (
